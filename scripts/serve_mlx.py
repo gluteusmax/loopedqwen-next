@@ -24,6 +24,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+try:
+    from transformers import Qwen3_5Tokenizer as _Qwen35Tokenizer
+    if not hasattr(_Qwen35Tokenizer, "rfind_think_start"):
+        setattr(_Qwen35Tokenizer, "rfind_think_start", lambda self, tokens, start=None, end=None: None)
+        setattr(_Qwen35Tokenizer, "has_thinking", False)
+        setattr(_Qwen35Tokenizer, "has_tool_calling", False)
+except Exception:
+    pass
+
 from mlx_flash.pack_resolver import (
     ADAPTER_VARIANTS,
     default_hf_repo_for_ram,
@@ -317,6 +326,20 @@ def main() -> None:
     ap.add_argument("--no-browser", dest="open_browser", action="store_false", help="Do not auto-open the Browser Chat UI")
     ap.set_defaults(open_browser=False)
     args = ap.parse_args()
+    for _name, _default in {
+        "adapter_path": None,
+        "decode_concurrency": 1,
+        "draft_model": None,
+        "kv_bits": None,
+        "kv_group_size": 64,
+        "prefill_step_size": 512,
+        "prompt_concurrency": 1,
+        "quantized_kv_start": 0,
+        "trust_remote_code": False,
+        "use_default_chat_template": False,
+    }.items():
+        if not hasattr(args, _name):
+            setattr(args, _name, _default)
 
     import mlx.core as mx
     from mlx_lm.models.cache import LRUPromptCache
@@ -379,6 +402,32 @@ def main() -> None:
             self.default_id = "Looped-Qwen3.8-Flash-Next"
             logging.info("Loading Qwen3.8-Flash-Next base pack: %s", model_spec)
             base_model, self.tokenizer = load_qwen4_exp_model(model_spec)
+            raw_tokenizer = self.tokenizer
+            try:
+                from mlx_lm.tokenizer_utils import TokenizerWrapper
+                wrapped_tokenizer = TokenizerWrapper(raw_tokenizer)
+                for attr in ("has_chat_template", "has_thinking", "has_tool_calling"):
+                    try:
+                        setattr(raw_tokenizer, attr, getattr(wrapped_tokenizer, attr))
+                    except Exception:
+                        pass
+                for method in ("rfind_think_start", "find_think_end", "rfind_think_end"):
+                    if hasattr(wrapped_tokenizer, method):
+                        try:
+                            setattr(raw_tokenizer, method, getattr(wrapped_tokenizer, method))
+                        except Exception:
+                            pass
+                self.tokenizer = wrapped_tokenizer
+            except Exception:
+                self.tokenizer = raw_tokenizer
+            self.processor = None
+            for attr, default in (
+                ("has_chat_template", bool(getattr(self.tokenizer, "chat_template", None))),
+                ("has_thinking", True),
+                ("has_tool_calling", True),
+            ):
+                if not hasattr(self.tokenizer, attr):
+                    setattr(self.tokenizer, attr, default)
             src_dir = getattr(base_model, "_source_model_dir", None)
             max_pos = getattr(base_model.language_model.args, "max_position_embeddings", 262144)
             self.context = min(eff_ctx, int(max_pos))
@@ -495,6 +544,13 @@ def main() -> None:
             )
 
         def handle_completion(self, request, stop_words):
+            # ThreadingHTTPServer handles each request on a fresh thread; MLX
+            # needs a stream bound to that thread before any eval/generate.
+            try:
+                import mlx.core as mx
+                mx.set_default_stream(mx.new_stream(mx.gpu))
+            except Exception:
+                pass
             provider = self.response_generator.model_provider
             if self.requested_model == "default_model":
                 self.requested_model = provider.default_id
@@ -507,6 +563,11 @@ def main() -> None:
                 return super().handle_completion(request, stop_words)
 
         def _handle_mtp_nonstream(self, provider: FlashModelProvider):
+            try:
+                import mlx.core as mx
+                mx.set_default_stream(mx.new_stream(mx.gpu))
+            except Exception:
+                pass
             tok = provider.tokenizer
             on, effort = provider.modes[self.requested_model]
             caller_kw = dict(self.body.get("chat_template_kwargs") or {})
