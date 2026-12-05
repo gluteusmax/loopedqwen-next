@@ -510,7 +510,10 @@ def main() -> None:
                 self.send_json({"error": "prompt exceeds served context"}, 400)
                 return
             cap = min(self.max_tokens, remaining)
-            eos_ids = list(getattr(tok, "eos_token_ids", None) or [tok.eos_token_id])
+            raw_eos = getattr(tok, "eos_token_ids", None)
+            if isinstance(raw_eos, int):  # plain HF tokenizers return a single int here
+                raw_eos = [raw_eos]
+            eos_ids = list(raw_eos or [tok.eos_token_id])
             think_end = (
                 tok.encode("</think>\n\n", add_special_tokens=False)
                 if eff_on and args.think_cap
