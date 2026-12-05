@@ -140,11 +140,32 @@ GPU_COUNT=0
 PER_GPU_MB=0
 GPU_NAME="none"
 if command -v nvidia-smi >/dev/null 2>&1; then
-  GPU_COUNT="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | wc -l | tr -d ' ')"
-  if (( GPU_COUNT > 0 )); then
-    PER_GPU_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ')"
-    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1)"
+  # Query once and check the exit status: under `set -e -o pipefail` a failing nvidia-smi inside
+  # a `$(... | wc -l)` pipeline used to end the installer with no message at all.
+  if ! GPU_MEM_LIST="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>&1)"; then
+    echo "ERROR: nvidia-smi is on PATH but failed, so GPU count and VRAM cannot be detected:" >&2
+    printf '%s\n' "$GPU_MEM_LIST" | head -n 5 | sed 's/^/         /' >&2
+    echo "       Check the NVIDIA driver (run 'nvidia-smi' by hand) and re-run this installer." >&2
+    exit 1
   fi
+  GPU_COUNT="$(printf '%s\n' "$GPU_MEM_LIST" | grep -c . || true)"
+  if (( GPU_COUNT > 0 )); then
+    PER_GPU_MB="$(printf '%s\n' "$GPU_MEM_LIST" | head -n 1 | tr -d ' ')"
+    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || true)"
+  fi
+fi
+# Unified-memory systems (e.g. DGX Spark) report memory.total as "[N/A]", which is not a number.
+if (( GPU_COUNT > 0 )) && ! [[ "$PER_GPU_MB" =~ ^[0-9]+$ ]]; then
+  if [[ "$MODEL_CHOICE" == "auto" ]]; then
+    echo "ERROR: nvidia-smi reports GPU memory as '${PER_GPU_MB}' for ${GPU_COUNT}x ${GPU_NAME} (unified-memory systems" >&2
+    echo "       such as DGX Spark report [N/A]), so the base model and tensor-parallel size cannot be auto-selected." >&2
+    echo "       Re-run with an explicit model (--fp8, --nvfp4, --bf16 or --model <repo|dir>) and set --tp," >&2
+    echo "       --gpu-mem and --max-model-len for your machine." >&2
+    exit 1
+  fi
+  echo "WARNING: nvidia-smi reports GPU memory as '${PER_GPU_MB}' for ${GPU_NAME}; VRAM is unknown (shown as 0 GB below)," >&2
+  echo "         so no VRAM-based tuning is applied to your explicit model choice." >&2
+  PER_GPU_MB=0
 fi
 PER_GPU_GB=$(( PER_GPU_MB / 1024 ))
 
@@ -172,10 +193,16 @@ if [[ "$MODEL_CHOICE" == "auto" ]]; then
     [[ -z "$GPU_MEM_UTIL" ]] && GPU_MEM_UTIL="0.92"
     [[ -z "$MAX_MODEL_LEN" ]] && MAX_MODEL_LEN="24576"
   else
-    BASE_MODEL="Qwen/Qwen3.8-Flash-Next-FP8"
-    [[ "$TP_SIZE" == "auto" ]] && TP_SIZE="1"
-    [[ -z "$GPU_MEM_UTIL" ]] && GPU_MEM_UTIL="0.95"
-    [[ -z "$MAX_MODEL_LEN" ]] && MAX_MODEL_LEN="26624"
+    # GPUs were detected but match none of the configurations above. This used to fall through to
+    # FP8 at TP=1, which cannot fit and fails with an out-of-memory error at model load.
+    echo "ERROR: Detected ${GPU_COUNT}x ${GPU_NAME} with ${PER_GPU_GB} GB VRAM each, which is below the minimum for auto-selection:" >&2
+    echo "         1x >= 135 GB        -> FP8, TP=1" >&2
+    echo "         2x >= 75 GB each    -> FP8, TP=2" >&2
+    echo "         1x >= 75 GB         -> NVFP4, TP=1" >&2
+    echo "         2x >= 44 GB each    -> NVFP4, TP=2" >&2
+    echo "       To proceed anyway, choose the model explicitly (--fp8, --nvfp4, --bf16 or --model <repo|dir>)" >&2
+    echo "       and set --tp, --gpu-mem and --max-model-len yourself." >&2
+    exit 1
   fi
 elif [[ "$MODEL_CHOICE" == "fp8" ]]; then
   BASE_MODEL="Qwen/Qwen3.8-Flash-Next-FP8"
