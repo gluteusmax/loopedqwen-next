@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "torch>=2.4.0",
     "safetensors>=0.4.5",
-    "transformers>=4.55.0",
+    "transformers>=4.55.0,<5.26",
     "huggingface-hub>=0.26.0",
     "numpy>=1.26.0",
 ]
@@ -28,7 +28,7 @@ mlx = [
     "huggingface-hub>=0.26.0",
     "hf-transfer>=0.1.8",
     "safetensors>=0.4.5",
-    "transformers>=4.55.0",
+    "transformers>=4.55.0,<5.26",
     "numpy>=1.26.0",
 ]
 dev = [

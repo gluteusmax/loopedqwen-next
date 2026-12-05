@@ -294,8 +294,9 @@ else
     fi
 
     if [ "$d" -gt 1 ] && [ -n "$CKPT_PATH" ]; then
-      bound_cnt=$(grep -c "vllm_looped_qwen4_exp: bound weights on tp_rank=" "$arm_out/vllm.log" 2>/dev/null || echo 0)
-      if [ "${bound_cnt:-0}" -lt "$VLLM_TP" ]; then
+      bound_cnt=$(grep -c "vllm_looped_qwen4_exp: bound weights on tp_rank=" "$arm_out/vllm.log" 2>/dev/null || true)
+      bound_cnt="${bound_cnt:-0}"
+      if [ "$bound_cnt" -lt "$VLLM_TP" ]; then
         log "FATAL: Expected $VLLM_TP TP ranks to bind vllm_looped_qwen4_exp weights, saw $bound_cnt!"
         exit 6
       fi

@@ -140,13 +140,25 @@ GPU_COUNT=0
 PER_GPU_MB=0
 GPU_NAME="none"
 if command -v nvidia-smi >/dev/null 2>&1; then
-  GPU_COUNT="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | wc -l | tr -d ' ')"
+  GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+  [[ "$GPU_COUNT" =~ ^[0-9]+$ ]] || GPU_COUNT=0
   if (( GPU_COUNT > 0 )); then
-    PER_GPU_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ')"
-    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1)"
+    RAW_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ' || echo 0)"
+    if [[ "$RAW_MB" =~ ^[0-9]+$ ]]; then
+      PER_GPU_MB="$RAW_MB"
+    else
+      # Unified-memory NVIDIA platforms (e.g. DGX Spark GB10) report `[N/A]` for GPU memory; fall back to host MemTotal
+      PER_GPU_MB="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+    fi
+    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo unknown)"
   fi
 fi
 PER_GPU_GB=$(( PER_GPU_MB / 1024 ))
+
+if (( GPU_COUNT > 0 && PER_GPU_GB > 0 && GPU_COUNT * PER_GPU_GB < 75 )) && [[ "$MODEL_CHOICE" == "auto" ]]; then
+  echo "ERROR: Detected ${GPU_COUNT}x ${GPU_NAME} (~${PER_GPU_GB} GB each). Qwen3.8-Flash-Next requires >= 80 GB total GPU memory (1x 80GB NVFP4, 2x 48GB NVFP4, 2x 80GB FP8, or 1x 141GB H200 FP8)." >&2
+  exit 1
+fi
 
 # Auto-select model & TP based on detected GPUs (with CPU PLE offload enabled)
 DTYPE_ARGS=()
@@ -279,6 +291,7 @@ export HF_HUB_ENABLE_HF_TRANSFER="\${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 export VLLM_LOOPED_CKPT="\${VLLM_LOOPED_CKPT:-$CACHED_CKPT}"
 export VLLM_LOOPED_NUM_PASSES="\${VLLM_LOOPED_NUM_PASSES:-$NUM_PASSES}"
 export VLLM_LOOPED_CD_OMEGA="\${VLLM_LOOPED_CD_OMEGA:-$CD_OMEGA}"
+export VLLM_LOOPED_CD_REF="\${VLLM_LOOPED_CD_REF:-first}"
 
 SUBCMD="serve"
 if [[ \$# -gt 0 ]]; then

@@ -312,7 +312,7 @@ MLX_DEPS=(
   "huggingface_hub[hf_xet]>=0.26.0"
   "hf_transfer>=0.1.8"
   "safetensors>=0.4.5"
-  "transformers>=4.55.0"
+  "transformers>=4.55.0,<5.26"
   "numpy>=1.26.0"
 )
 if command -v uv >/dev/null 2>&1; then
