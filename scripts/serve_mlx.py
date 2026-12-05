@@ -303,6 +303,12 @@ def main() -> None:
     ap.add_argument("--think-cap", type=int, default=16000)
     ap.add_argument("--prompt-cache-size", type=int, default=4)
     ap.add_argument("--open-browser", action="store_true", help="Open the Browser Chat UI once ready")
+    ap.add_argument(
+        "--no-browser",
+        dest="open_browser",
+        action="store_false",
+        help="Do not open the Browser Chat UI (same flag name as install_mac.sh; overrides --open-browser)",
+    )
     args = ap.parse_args()
 
     import mlx.core as mx
