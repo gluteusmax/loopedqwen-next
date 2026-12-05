@@ -242,7 +242,7 @@ fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "[dry-run] Planned launch command:"
-  echo "  VLLM_LOOPED_CKPT='${CKPT_SPEC}' VLLM_LOOPED_NUM_PASSES=${NUM_PASSES} VLLM_LOOPED_CD_OMEGA=${CD_OMEGA} \\"
+  echo "  VLLM_LOOPED_CKPT='${CKPT_SPEC}' VLLM_LOOPED_NUM_PASSES=${NUM_PASSES} VLLM_LOOPED_CD_OMEGA=${CD_OMEGA} VLLM_LOOPED_CD_REF=\${VLLM_LOOPED_CD_REF:-first} \\"
   echo "  vllm serve ${BASE_MODEL} --trust-remote-code --hf-overrides '{\"architectures\":[\"LoopedQwen4ExpForCausalLM\"]}' \\"
   echo "    --engram-config '{\"cpu_offload\": true}' --attention-config '{\"indexer_kv_dtype\": \"fp8\"}' \\"
   echo "    --additional-config '{\"gdn_prefill_backend\": \"triton\"}' --compilation-config '{\"mode\": 0, \"cudagraph_mode\": \"FULL_DECODE_ONLY\"}' \\"
@@ -306,6 +306,9 @@ export HF_HUB_ENABLE_HF_TRANSFER="\${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 export VLLM_LOOPED_CKPT="\${VLLM_LOOPED_CKPT:-$CACHED_CKPT}"
 export VLLM_LOOPED_NUM_PASSES="\${VLLM_LOOPED_NUM_PASSES:-$NUM_PASSES}"
 export VLLM_LOOPED_CD_OMEGA="\${VLLM_LOOPED_CD_OMEGA:-$CD_OMEGA}"
+# LoopCD reference state. "first" is what the trainer writes and scripts/check_loop_sidecar.py accepts;
+# without it the plugin takes the value from the checkpoint JSON (the published one still says "prev").
+export VLLM_LOOPED_CD_REF="\${VLLM_LOOPED_CD_REF:-first}"
 
 SUBCMD="serve"
 if [[ \$# -gt 0 ]]; then
