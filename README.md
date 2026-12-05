@@ -4,6 +4,7 @@
 
 - **Unified Adapter & Pre-Folded `MLX` Sidecars on Hugging Face:** [`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) (MIT)
 - **Built Upon & Cross-Compatible With:** Alexey's ([`@superalesha`](https://x.com/superalesha)) [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) & [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata) (MIT)
+- **Looking for Looped `Qwen4-35B-A3B` (`qwen4_moe`)?** Its trainer launcher, `vllm_looped_qwen38` plugin, and scorecard live in [`jasontitus/loopedqwen`](https://github.com/jasontitus/loopedqwen) (adapter on [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)).
 
 ![Better Together: Merging Open-Source Recurrent-Depth Adapters on Qwen3.8-Flash-Next](assets/01_merged_collaboration_hero.png)
 
