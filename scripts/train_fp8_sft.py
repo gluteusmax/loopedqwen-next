@@ -399,6 +399,23 @@ def main() -> None:
 
     raw_cfg = json.loads(model_cfg_file.read_text(encoding="utf-8"))
     n_layers_cfg = int(raw_cfg.get("text_config", raw_cfg).get("num_hidden_layers", 48))
+    # Frozen-readout guard: LoopedQwen4Exp clamps the Coda LoRA range to the model depth without a word,
+    # so an over-long range used to train LoRA right up to lm_head (e.g. the 48-layer defaults on a 40-layer model).
+    lora_reach = args.core_end + args.coda_lora_layers
+    if lora_reach > n_layers_cfg:
+        raise SystemExit(
+            f"[sft-init] ERROR: --core-end {args.core_end} + --coda-lora-layers {args.coda_lora_layers} = {lora_reach}, but this model has "
+            f"only {n_layers_cfg} layers. The Coda LoRA range would be silently clamped to L{args.core_end}..{n_layers_cfg - 1}, leaving no "
+            f"frozen readout layer under lm_head. Choose --core-end / --coda-lora-layers so that their sum is at most {n_layers_cfg - 1}."
+        )
+    if lora_reach == n_layers_cfg:
+        bar = "!" * 100
+        print(
+            f"{bar}\n[sft-init] WARNING: --core-end {args.core_end} + --coda-lora-layers {args.coda_lora_layers} = {lora_reach} = model depth. "
+            f"LoRA layers reach L{n_layers_cfg - 1}, so NO frozen readout layer is left under lm_head.\n"
+            f"[sft-init] WARNING: lower --coda-lora-layers unless you intend to train the readout.\n{bar}",
+            flush=True,
+        )
     pin_all_floor = 75.0 if n_layers_cfg <= 40 else 125.0
     vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
     pin_spec = args.pin_layers
