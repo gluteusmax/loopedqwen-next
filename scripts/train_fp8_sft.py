@@ -442,6 +442,7 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--core-start", type=int, default=16)
     ap.add_argument("--core-end", type=int, default=32)
+    ap.add_argument("--lora-rank", type=int, default=16, help="Core LoRA rank (0 = pure zero-LoRA bridge-only training)")
     ap.add_argument("--coda-lora-layers", type=int, default=8, help="Coda LoRA layers starting at core_end (8 -> L32..39, leaving L40..47 frozen)")
     ap.add_argument("--gate-lora-rank", type=int, default=8, help="Core MoE router LoRA rank")
     ap.add_argument("--mixer-layers", type=str, default="19,23,27,31")
@@ -531,6 +532,8 @@ def main() -> None:
         max_trained_passes=max(pass_choices),
         mixer_layers=mixer_layers,
         mixer_source=args.mixer_source,
+        lora_rank=args.lora_rank,
+        coda_lora_rank=0 if args.lora_rank == 0 else args.lora_rank,
         coda_lora_layers=args.coda_lora_layers,
         gate_lora_rank=args.gate_lora_rank,
         loop_cd_omega=0.0,  # SFT never trains or validates with LoopCD: do not serialize 0.15 as the serving default
