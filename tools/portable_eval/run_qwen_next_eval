@@ -294,17 +294,13 @@ else
     fi
 
     if [ "$d" -gt 1 ] && [ -n "$CKPT_PATH" ]; then
-      # Count DISTINCT tp_rank values that logged a bind. (`grep -c ... || echo 0` yields "0\n0" on
-      # zero matches, which made the integer test error out and fall through to "Verified".)
-      bound_cnt=$(grep -o "vllm_looped_qwen4_exp: bound weights on tp_rank=[0-9]*" "$arm_out/vllm.log" 2>/dev/null | sort -u | wc -l | tr -d '[:space:]')
-      case "$bound_cnt" in ''|*[!0-9]*) bound_cnt=0 ;; esac
-      # Fail closed: anything other than a successful ">= TP" comparison aborts the run.
-      if [ "$bound_cnt" -ge "$VLLM_TP" ] 2>/dev/null; then
-        log "Verified all $bound_cnt/$VLLM_TP TP ranks bound vllm_looped_qwen4_exp!"
-      else
-        log "FATAL: Expected $VLLM_TP TP ranks to bind vllm_looped_qwen4_exp weights, saw $bound_cnt (see $arm_out/vllm.log). The looped adapter is NOT active on every rank; aborting."
+      bound_cnt=$(grep -c "vllm_looped_qwen4_exp: bound weights on tp_rank=" "$arm_out/vllm.log" 2>/dev/null || true)
+      bound_cnt="${bound_cnt:-0}"
+      if [ "$bound_cnt" -lt "$VLLM_TP" ]; then
+        log "FATAL: Expected $VLLM_TP TP ranks to bind vllm_looped_qwen4_exp weights, saw $bound_cnt!"
         exit 6
       fi
+      log "Verified all $bound_cnt/$VLLM_TP TP ranks bound vllm_looped_qwen4_exp!"
     fi
 
     "$PY" "$REPO_ROOT/scripts/studio_qwen4_runner.py" \

@@ -273,14 +273,9 @@ def find_local_qwen_next_base(
     return scored[0][1]
 
 
-def _abs_keep_name(path: str | Path) -> Path:
-    """Absolute path WITHOUT following symlinks.
-
-    Hugging Face cache snapshots are symlinks to extensionless blobs; `Path.resolve()` follows
-    them, and `mx.load` (which picks the format from the file extension) then cannot read the
-    adapter, and the sibling `.json` metadata can no longer be found next to it.
-    """
-    return Path(os.path.abspath(Path(path).expanduser()))
+def _abs_no_resolve(p: Path) -> Path:
+    """Return an absolute Path WITHOUT resolving symlinks (preserves HF Hub `.safetensors`/`.json` names)."""
+    return Path(os.path.abspath(os.path.expanduser(str(p))))
 
 
 def resolve_adapter_checkpoint(
@@ -292,27 +287,27 @@ def resolve_adapter_checkpoint(
 ) -> Tuple[Path, Optional[Path]]:
     """Resolve local `.safetensors` path or download from Hugging Face Hub."""
     if checkpoint:
-        cand = Path(checkpoint).expanduser()
+        cand = _abs_no_resolve(Path(checkpoint))
         if cand.is_file():
             mp = cand.with_suffix(".json")
-            return _abs_keep_name(cand), (_abs_keep_name(mp) if mp.is_file() else None)
+            return cand, (mp if mp.is_file() else None)
         if cand.is_dir():
             for name in ("ckpt_final.safetensors", "ckpt_0024.safetensors"):
                 f = cand / name
                 if f.is_file():
                     mp = f.with_suffix(".json")
-                    return _abs_keep_name(f), (_abs_keep_name(mp) if mp.is_file() else None)
+                    return f, (mp if mp.is_file() else None)
         if ":" in checkpoint and not cand.exists():
             r_id, rel = checkpoint.split(":", 1)
             from huggingface_hub import hf_hub_download
 
             kw = {"cache_dir": str(cache_dir)} if cache_dir else {}
-            ck = _abs_keep_name(hf_hub_download(repo_id=r_id, filename=rel, **kw))
+            ck = _abs_no_resolve(Path(hf_hub_download(repo_id=r_id, filename=rel, **kw)))
             js = None
             if rel.endswith(".safetensors"):
                 try:
-                    js = _abs_keep_name(
-                        hf_hub_download(repo_id=r_id, filename=rel[: -len(".safetensors")] + ".json", **kw)
+                    js = _abs_no_resolve(
+                        Path(hf_hub_download(repo_id=r_id, filename=rel[: -len(".safetensors")] + ".json", **kw))
                     )
                 except Exception:
                     js = None
@@ -325,8 +320,8 @@ def resolve_adapter_checkpoint(
     from huggingface_hub import hf_hub_download
 
     kw = {"cache_dir": str(cache_dir)} if cache_dir else {}
-    local_ckpt = _abs_keep_name(hf_hub_download(repo_id=eff_repo, filename=ckpt_rel, **kw))
-    local_meta = _abs_keep_name(hf_hub_download(repo_id=eff_repo, filename=meta_rel, **kw))
+    local_ckpt = _abs_no_resolve(Path(hf_hub_download(repo_id=eff_repo, filename=ckpt_rel, **kw)))
+    local_meta = _abs_no_resolve(Path(hf_hub_download(repo_id=eff_repo, filename=meta_rel, **kw)))
     return local_ckpt, local_meta
 
 

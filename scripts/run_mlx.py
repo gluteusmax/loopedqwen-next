@@ -89,12 +89,19 @@ def _generate_turn(
             )
     prompt_ids = tokenizer.encode(prompt_text)
 
-    raw_eos = getattr(tokenizer, "eos_token_ids", None)
-    if isinstance(raw_eos, int):  # plain HF tokenizers return a single int here, not a collection
-        raw_eos = [raw_eos]
-    eos_ids = set(raw_eos or [])
-    if getattr(tokenizer, "eos_token_id", None) is not None:
-        eos_ids.add(int(tokenizer.eos_token_id))
+    eos_ids = set()
+    raw_eos_ids = getattr(tokenizer, "eos_token_ids", None)
+    if callable(raw_eos_ids):
+        raw_eos_ids = raw_eos_ids()
+    if isinstance(raw_eos_ids, int):
+        eos_ids.add(int(raw_eos_ids))
+    elif raw_eos_ids is not None:
+        eos_ids.update(int(x) for x in raw_eos_ids)
+    raw_eos_id = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(raw_eos_id, int):
+        eos_ids.add(int(raw_eos_id))
+    elif isinstance(raw_eos_id, (list, tuple, set)):
+        eos_ids.update(int(x) for x in raw_eos_id)
     sampler = make_sampler(temp=float(temp)) if temp > 0.0 else None
 
     t0 = time.perf_counter()

@@ -13,7 +13,7 @@ dependencies = [
     "safetensors>=0.4.5",
     # Capped below 5.26: transformers 5.26.0 changed the qwen4_exp QSA indexer/cache
     # internals that src/looped_qwen_next/h200_kernels.py patches (AttributeError on
-    # the first forward). 5.24.x and 5.25.x are the versions the code runs on.
+    # the first forward). 5.24.x and 5.25.x are the versions the code runs on (5.23.0: 10 test failures).
     "transformers>=5.24.0,<5.26",
     "huggingface-hub>=0.26.0",
     "numpy>=1.26.0",
@@ -31,7 +31,7 @@ mlx = [
     "huggingface-hub>=0.26.0",
     "hf-transfer>=0.1.8",
     "safetensors>=0.4.5",
-    "transformers>=5.24.0,<5.26",
+    "transformers>=4.55.0,<5.26",
     "numpy>=1.26.0",
 ]
 dev = [

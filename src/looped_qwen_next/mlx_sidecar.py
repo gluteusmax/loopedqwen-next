@@ -65,8 +65,9 @@ class MlxLoopedQwen4Adapter:
         self.mixer_source = str(meta.get("mixer_source", "core_exit"))
         self.s_hat_mode = str(meta.get("s_hat_mode", "mul_ref_rms"))
         self.delta_rms_match = bool(meta.get("delta_rms_match", False))
+        self.sushi_compat = bool(meta.get("sushi_compat", False))
         self.loop_cd_omega = float(meta.get("loop_cd_omega", 0.0))
-        self.loop_cd_ref = str(meta.get("loop_cd_ref", "prev"))
+        self.loop_cd_ref = str(meta.get("loop_cd_ref", "first"))
         self.loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "global"))
         self.eps = 1e-6
 
@@ -167,7 +168,8 @@ class MlxLoopedQwen4Adapter:
         gs_tanh = self._to_f32(w[f"pass.{pass_idx}.workspace_entry.gs_tanh"])
         gm = self._to_f32(w[f"pass.{pass_idx}.workspace_entry.gm"])
         if self.delta_rms_match:
-            gm = xp.tanh(gm)
+            if not self.sushi_compat:
+                gm = xp.tanh(gm)
             delta4 = self._rms_match(delta4, af)
         out4 = af + gs_tanh * (s_hat - af) + gm * delta4
         return self._cast_like(out4.reshape(*prefix, self.hc_count * self.hidden_size), anchor)
@@ -190,8 +192,9 @@ class MlxLoopedQwen4Adapter:
         one_plus_dk = self._to_f32(w[f"pass.{pass_idx}.mixer.{layer_idx}.one_plus_dkappa"])
         gamma = self._to_f32(w[f"pass.{pass_idx}.mixer.{layer_idx}.gamma"])
         if self.delta_rms_match:
-            one_plus_dk = 1.0 + self._xp.tanh(one_plus_dk - 1.0)
-            gamma = self._xp.tanh(gamma)
+            if not self.sushi_compat:
+                one_plus_dk = 1.0 + self._xp.tanh(one_plus_dk - 1.0)
+                gamma = self._xp.tanh(gamma)
             delta4 = self._rms_match(delta4, x4)
         out4 = one_plus_dk * x4 + gamma * delta4
         return self._cast_like(out4.reshape(*prefix, self.hc_count * self.hidden_size), h_cur)

@@ -140,34 +140,33 @@ GPU_COUNT=0
 PER_GPU_MB=0
 GPU_NAME="none"
 if command -v nvidia-smi >/dev/null 2>&1; then
-  # Query once and check the exit status: under `set -e -o pipefail` a failing nvidia-smi inside
-  # a `$(... | wc -l)` pipeline used to end the installer with no message at all.
-  if ! GPU_MEM_LIST="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>&1)"; then
+  # A failing nvidia-smi (driver/library mismatch, no device access) used to read as "0 GPUs" and pick
+  # the CPU-less FP8 default; say so instead.
+  if ! NVSMI_OUT="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>&1)"; then
     echo "ERROR: nvidia-smi is on PATH but failed, so GPU count and VRAM cannot be detected:" >&2
-    printf '%s\n' "$GPU_MEM_LIST" | head -n 5 | sed 's/^/         /' >&2
+    printf '%s\n' "$NVSMI_OUT" | head -n 5 | sed 's/^/         /' >&2
     echo "       Check the NVIDIA driver (run 'nvidia-smi' by hand) and re-run this installer." >&2
     exit 1
   fi
-  GPU_COUNT="$(printf '%s\n' "$GPU_MEM_LIST" | grep -c . || true)"
+  GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+  [[ "$GPU_COUNT" =~ ^[0-9]+$ ]] || GPU_COUNT=0
   if (( GPU_COUNT > 0 )); then
-    PER_GPU_MB="$(printf '%s\n' "$GPU_MEM_LIST" | head -n 1 | tr -d ' ')"
-    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || true)"
+    RAW_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ' || echo 0)"
+    if [[ "$RAW_MB" =~ ^[0-9]+$ ]]; then
+      PER_GPU_MB="$RAW_MB"
+    else
+      # Unified-memory NVIDIA platforms (e.g. DGX Spark GB10) report `[N/A]` for GPU memory; fall back to host MemTotal
+      PER_GPU_MB="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+    fi
+    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo unknown)"
   fi
-fi
-# Unified-memory systems (e.g. DGX Spark) report memory.total as "[N/A]", which is not a number.
-if (( GPU_COUNT > 0 )) && ! [[ "$PER_GPU_MB" =~ ^[0-9]+$ ]]; then
-  if [[ "$MODEL_CHOICE" == "auto" ]]; then
-    echo "ERROR: nvidia-smi reports GPU memory as '${PER_GPU_MB}' for ${GPU_COUNT}x ${GPU_NAME} (unified-memory systems" >&2
-    echo "       such as DGX Spark report [N/A]), so the base model and tensor-parallel size cannot be auto-selected." >&2
-    echo "       Re-run with an explicit model (--fp8, --nvfp4, --bf16 or --model <repo|dir>) and set --tp," >&2
-    echo "       --gpu-mem and --max-model-len for your machine." >&2
-    exit 1
-  fi
-  echo "WARNING: nvidia-smi reports GPU memory as '${PER_GPU_MB}' for ${GPU_NAME}; VRAM is unknown (shown as 0 GB below)," >&2
-  echo "         so no VRAM-based tuning is applied to your explicit model choice." >&2
-  PER_GPU_MB=0
 fi
 PER_GPU_GB=$(( PER_GPU_MB / 1024 ))
+
+if (( GPU_COUNT > 0 && PER_GPU_GB > 0 && GPU_COUNT * PER_GPU_GB < 75 )) && [[ "$MODEL_CHOICE" == "auto" ]]; then
+  echo "ERROR: Detected ${GPU_COUNT}x ${GPU_NAME} (~${PER_GPU_GB} GB each). Qwen3.8-Flash-Next requires >= 80 GB total GPU memory (1x 80GB NVFP4, 2x 48GB NVFP4, 2x 80GB FP8, or 1x 141GB H200 FP8)." >&2
+  exit 1
+fi
 
 # Auto-select model & TP based on detected GPUs (with CPU PLE offload enabled)
 DTYPE_ARGS=()
@@ -306,8 +305,6 @@ export HF_HUB_ENABLE_HF_TRANSFER="\${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 export VLLM_LOOPED_CKPT="\${VLLM_LOOPED_CKPT:-$CACHED_CKPT}"
 export VLLM_LOOPED_NUM_PASSES="\${VLLM_LOOPED_NUM_PASSES:-$NUM_PASSES}"
 export VLLM_LOOPED_CD_OMEGA="\${VLLM_LOOPED_CD_OMEGA:-$CD_OMEGA}"
-# LoopCD reference state. "first" is what the trainer writes and scripts/check_loop_sidecar.py accepts;
-# without it the plugin takes the value from the checkpoint JSON (the published one still says "prev").
 export VLLM_LOOPED_CD_REF="\${VLLM_LOOPED_CD_REF:-first}"
 
 SUBCMD="serve"

@@ -302,13 +302,9 @@ def main() -> None:
     ap.add_argument("--num-draft-tokens", type=int, default=1)
     ap.add_argument("--think-cap", type=int, default=16000)
     ap.add_argument("--prompt-cache-size", type=int, default=4)
-    ap.add_argument("--open-browser", action="store_true", help="Open the Browser Chat UI once ready")
-    ap.add_argument(
-        "--no-browser",
-        dest="open_browser",
-        action="store_false",
-        help="Do not open the Browser Chat UI (same flag name as install_mac.sh; overrides --open-browser)",
-    )
+    ap.add_argument("--open-browser", dest="open_browser", action="store_true", help="Open the Browser Chat UI once ready")
+    ap.add_argument("--no-browser", dest="open_browser", action="store_false", help="Do not auto-open the Browser Chat UI")
+    ap.set_defaults(open_browser=False)
     args = ap.parse_args()
 
     import mlx.core as mx
@@ -358,6 +354,9 @@ def main() -> None:
         draft_model = None
 
         def __init__(self):
+            import threading
+
+            self.gen_lock = threading.Lock()
             self.cli_args = args
             self.modes = _build_modes(eff_passes)
             self.default_id = "Looped-Qwen3.8-Flash-Next"
@@ -485,9 +484,10 @@ def main() -> None:
             if self.requested_model not in provider.modes:
                 self.send_json({"error": f"unknown model {self.requested_model!r}"}, 404)
                 return
-            if provider.mtp_active and not self.stream and getattr(request, "tools", None) is None:
-                return self._handle_mtp_nonstream(provider)
-            return super().handle_completion(request, stop_words)
+            with provider.gen_lock:
+                if provider.mtp_active and not self.stream and getattr(request, "tools", None) is None:
+                    return self._handle_mtp_nonstream(provider)
+                return super().handle_completion(request, stop_words)
 
         def _handle_mtp_nonstream(self, provider: FlashModelProvider):
             tok = provider.tokenizer
@@ -516,32 +516,48 @@ def main() -> None:
                 self.send_json({"error": "prompt exceeds served context"}, 400)
                 return
             cap = min(self.max_tokens, remaining)
-            raw_eos = getattr(tok, "eos_token_ids", None)
-            if isinstance(raw_eos, int):  # plain HF tokenizers return a single int here
-                raw_eos = [raw_eos]
-            eos_ids = list(raw_eos or [tok.eos_token_id])
+            eos_set = set()
+            raw_eos_ids = getattr(tok, "eos_token_ids", None)
+            if callable(raw_eos_ids):
+                raw_eos_ids = raw_eos_ids()
+            if isinstance(raw_eos_ids, int):
+                eos_set.add(int(raw_eos_ids))
+            elif raw_eos_ids is not None:
+                eos_set.update(int(x) for x in raw_eos_ids)
+            raw_eos_id = getattr(tok, "eos_token_id", None)
+            if isinstance(raw_eos_id, int):
+                eos_set.add(int(raw_eos_id))
+            elif isinstance(raw_eos_id, (list, tuple, set)):
+                eos_set.update(int(x) for x in raw_eos_id)
+            eos_ids = sorted(eos_set)
             think_end = (
-                tok.encode("</think>\n\n", add_special_tokens=False)
+                tok.encode("</think>", add_special_tokens=False)
                 if eff_on and args.think_cap
                 else None
             )
+            req_temp = float(self.body.get("temperature", 0.0) or 0.0)
+            from mlx_lm.sample_utils import make_sampler
+
+            sampler = make_sampler(temp=req_temp) if req_temp > 0.0 else None
             t0 = time.perf_counter()
             stats = SpecDecodeStats()
-            out_ids = [
-                s.token
-                for s in mtp_speculative_stream(
-                    provider.model,
-                    prompt_ids,
-                    max_tokens=cap,
-                    num_passes=max(1, eff_passes),
-                    num_draft=args.num_draft_tokens,
-                    eos_token_ids=eos_ids,
-                    think_end_tokens=think_end,
-                    think_cap=args.think_cap if eff_on else None,
-                    prefill_step_size=512,
-                    stats_out=stats,
-                )
-            ]
+            out_ids = []
+            for s in mtp_speculative_stream(
+                provider.model,
+                prompt_ids,
+                max_tokens=cap,
+                num_passes=max(1, eff_passes),
+                num_draft=args.num_draft_tokens,
+                eos_token_ids=eos_ids,
+                sampler=sampler,
+                think_end_tokens=think_end,
+                think_cap=args.think_cap if eff_on else None,
+                prefill_step_size=512,
+                stats_out=stats,
+            ):
+                if s.token in eos_set:
+                    break
+                out_ids.append(s.token)
             elapsed = max(1e-6, time.perf_counter() - t0)
             raw_text = tok.decode(out_ids)
             reasoning_content: Optional[str] = None
