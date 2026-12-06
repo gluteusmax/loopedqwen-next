@@ -25,6 +25,21 @@ ADAPTER_VARIANTS: Dict[str, Tuple[str, str, str]] = {
         "ckpt_final.safetensors",
         "ckpt_final.json",
     ),
+    "qwen4_35b": (
+        "sliderforthewin/Looped-Qwen4-35B-A3B",
+        "mlx/default_t2/loop_adapter_mlx.safetensors",
+        "mlx/default_t2/loop_adapter_mlx.json",
+    ),
+    "qwen4_35b_t2": (
+        "sliderforthewin/Looped-Qwen4-35B-A3B",
+        "mlx/default_t2/loop_adapter_mlx.safetensors",
+        "mlx/default_t2/loop_adapter_mlx.json",
+    ),
+    "qwen4_35b_t3": (
+        "sliderforthewin/Looped-Qwen4-35B-A3B",
+        "mlx/default_t3/loop_adapter_mlx.safetensors",
+        "mlx/default_t3/loop_adapter_mlx.json",
+    ),
 }
 
 # Verified HF packs with SSD-mmapped `ngram_table.bin` (0 GB RAM for the 51.2B PLE table!)
@@ -118,8 +133,9 @@ def is_valid_mlx_qwen_next_dir(
     path: Path,
     *,
     require_quantized: bool = True,
+    expected_layers: Optional[int] = None,
 ) -> Tuple[bool, int, float]:
-    """Return `(is_valid, approx_bits, active_ram_gb)` for a local `qwen4_exp` MLX pack."""
+    """Return `(is_valid, approx_bits, active_ram_gb)` for a local `qwen4_exp` or `qwen4_moe` MLX pack."""
     if not path.is_dir():
         return False, 0, 0.0
     low_name = str(path).lower()
@@ -134,7 +150,11 @@ def is_valid_mlx_qwen_next_dir(
         return False, 0, 0.0
 
     mt = cfg.get("model_type") or (cfg.get("text_config") or {}).get("model_type")
-    if mt not in ("qwen4_exp", "qwen4_exp_text"):
+    if mt not in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
+        return False, 0, 0.0
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    n_layers = int(tc.get("num_hidden_layers") or (40 if str(mt).startswith("qwen4_moe") else 48))
+    if expected_layers is not None and n_layers != int(expected_layers):
         return False, 0, 0.0
 
     # Reject CUDA FP8 / ModelOpt NVFP4 checkpoints when auto-probing MLX packs
@@ -212,15 +232,16 @@ def find_local_qwen_next_base(
     *,
     ram_gb: Optional[int] = None,
     explicit_bits: Optional[str] = None,
+    expected_layers: Optional[int] = None,
 ) -> Optional[Path]:
-    """Scan env vars, `~/.mlx-serve/models`, and HF caches for an existing `Qwen3.8-Flash-Next` MLX pack."""
+    """Scan env vars, `~/.mlx-serve/models`, and HF caches for an existing `Qwen4-35B-A3B` or `Qwen3.8-Flash-Next` MLX pack."""
     eff_ram = detect_mac_ram_gb() if ram_gb is None else int(ram_gb)
     want_bits = int(select_bits_for_ram(eff_ram, explicit_bits)) if explicit_bits else None
 
     env_dir = os.environ.get("QWEN_NEXT_MODEL_DIR", "").strip()
     if env_dir:
         p = Path(env_dir).expanduser()
-        ok, _, _ = is_valid_mlx_qwen_next_dir(p, require_quantized=False)
+        ok, _, _ = is_valid_mlx_qwen_next_dir(p, require_quantized=False, expected_layers=expected_layers)
         if ok:
             return p.resolve()
 
@@ -230,7 +251,8 @@ def find_local_qwen_next_base(
     mlx_serve_dir = home / ".mlx-serve" / "models"
     if mlx_serve_dir.is_dir():
         for sub in sorted(mlx_serve_dir.rglob("config.json")):
-            if "flash-next" in str(sub.parent).lower() or "qwen3.8-flash" in str(sub.parent).lower():
+            plow = str(sub.parent).lower()
+            if any(tag in plow for tag in ("flash-next", "qwen3.8-flash", "qwen4-35b", "qwen4_35b")):
                 candidate_dirs.append(sub.parent)
 
     hf_hubs = [home / ".cache" / "huggingface" / "hub"]
@@ -246,17 +268,18 @@ def find_local_qwen_next_base(
         if not hub.is_dir() or hub in seen_hubs:
             continue
         seen_hubs.add(hub)
-        for repo_dir in sorted(hub.glob("models--*Flash-Next*")):
-            snaps = repo_dir / "snapshots"
-            if snaps.is_dir():
-                for snap in sorted(snaps.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-                    candidate_dirs.append(snap)
+        for pat in ("models--*Flash-Next*", "models--*Qwen4-35B*"):
+            for repo_dir in sorted(hub.glob(pat)):
+                snaps = repo_dir / "snapshots"
+                if snaps.is_dir():
+                    for snap in sorted(snaps.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                        candidate_dirs.append(snap)
 
     # Filter to packs that fit comfortably in unified RAM (leaving ~8 GB for macOS + KV cache)
     max_ram_budget = max(56.0, float(eff_ram) - 8.0)
     scored: List[Tuple[Tuple[int, float], Path]] = []
     for cand in candidate_dirs:
-        ok, bits, active_gb = is_valid_mlx_qwen_next_dir(cand, require_quantized=True)
+        ok, bits, active_gb = is_valid_mlx_qwen_next_dir(cand, require_quantized=True, expected_layers=expected_layers)
         if not ok:
             continue
         if want_bits is not None and bits != want_bits:
@@ -292,7 +315,7 @@ def resolve_adapter_checkpoint(
             mp = cand.with_suffix(".json")
             return cand, (mp if mp.is_file() else None)
         if cand.is_dir():
-            for name in ("ckpt_final.safetensors", "ckpt_0024.safetensors"):
+            for name in ("loop_adapter_mlx.safetensors", "ckpt_best.safetensors", "ckpt_final.safetensors", "ckpt_0024.safetensors"):
                 f = cand / name
                 if f.is_file():
                     mp = f.with_suffix(".json")

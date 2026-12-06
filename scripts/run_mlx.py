@@ -73,9 +73,9 @@ def _generate_turn(
             tokenize=False,
             add_generation_prompt=True,
             enable_thinking=bool(thinking),
-            reasoning_effort="xhigh" if thinking else "low",
+            reasoning_effort="high" if thinking else "off",
         )
-    except TypeError:
+    except (TypeError, ValueError):
         try:
             prompt_text = tokenizer.apply_chat_template(
                 list(messages),
@@ -83,11 +83,14 @@ def _generate_turn(
                 add_generation_prompt=True,
                 enable_thinking=bool(thinking),
             )
-        except TypeError:
+        except (TypeError, ValueError):
             prompt_text = tokenizer.apply_chat_template(
                 list(messages), tokenize=False, add_generation_prompt=True
             )
-    prompt_ids = tokenizer.encode(prompt_text)
+    try:
+        prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
+    except TypeError:
+        prompt_ids = tokenizer.encode(prompt_text)
 
     eos_ids = set()
     raw_eos_ids = getattr(tokenizer, "eos_token_ids", None)
@@ -232,9 +235,15 @@ def main() -> None:
     cfg = FlashLoopConfig.from_metadata(raw_meta, **overrides) if raw_meta else FlashLoopConfig(**overrides)
 
     model_spec = args.model
+    exp_layers = 40 if int(cfg.core_start) == 12 else (48 if int(cfg.core_start) == 16 else None)
     if model_spec == "auto":
-        local_base = find_local_qwen_next_base(ram_gb=ram_gb, explicit_bits=args.bits)
-        model_spec = str(local_base) if local_base is not None else default_hf_repo_for_ram(ram_gb, args.bits)
+        local_base = find_local_qwen_next_base(ram_gb=ram_gb, explicit_bits=args.bits, expected_layers=exp_layers)
+        if local_base is not None:
+            model_spec = str(local_base)
+        elif exp_layers == 40:
+            model_spec = "ddalcu/Qwen4-35B-A3B-MLX-Serve-4bit" if ram_gb < 64 else "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"
+        else:
+            model_spec = default_hf_repo_for_ram(ram_gb, args.bits)
 
     print(f"==> Loading Qwen3.8-Flash-Next base pack: {model_spec}")
     base_model, tokenizer = load_qwen4_exp_model(model_spec)

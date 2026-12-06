@@ -23,11 +23,39 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.utils import checkpoint as checkpoint_module
 from mlx.utils import tree_flatten
-from mlx_lm.models.activations import swiglu
+try:
+    from mlx_lm.models.activations import swiglu
+except ImportError:
+    def swiglu(gate: mx.array, x: mx.array) -> mx.array:
+        return nn.silu(gate) * x
 from mlx_lm.models.base import create_ssm_mask
 from mlx_lm.models.cache import ArraysCache
 
-from .qwen4_exp_mlx import GroupedRMSNorm, QSACache, Qwen4ExpMTP
+try:
+    from .qwen4_exp_mlx import GroupedRMSNorm, QSACache, Qwen4ExpMTP
+except ImportError:
+    from qwen4_exp_mlx import GroupedRMSNorm, QSACache, Qwen4ExpMTP
+
+DFLASH2_QWEN4_35B_DEFAULT_LAYERS: Tuple[int, ...] = (3, 11, 19, 27, 35)
+
+
+def default_qwen4_loop_geometry(num_layers: int) -> Tuple[int, int, int, Tuple[int, ...]]:
+    """Return ``(core_start, core_end, coda_lora_layers, dflash_tap_layers)`` for
+    40-layer ``Qwen4-35B-A3B`` (`12..28`) or 48-layer ``Qwen3.8-Flash-Next`` (`16..32`).
+    """
+    n = int(num_layers)
+    if n == 40:
+        return (12, 28, 8, DFLASH2_QWEN4_35B_DEFAULT_LAYERS)
+    if n == 48:
+        return (16, 32, 8, DFLASH2_FLASH_DEFAULT_LAYERS)
+    blocks = max(3, n // 4)
+    pre_blocks = max(1, (blocks - max(1, round(blocks * 0.4))) // 2)
+    core_blocks = max(1, blocks - 2 * pre_blocks)
+    cs = pre_blocks * 4
+    ce = min(n - 4, (pre_blocks + core_blocks) * 4)
+    coda_lora = max(4, ((n - ce) * 2 // 3 // 4) * 4 or min(8, n - ce))
+    taps = tuple(sorted({min(n - 1, max(0, int(round((k + 0.5) * n / 5)) - 1)) for k in range(5)}))
+    return (cs, ce, coda_lora, taps)
 
 
 def _linear_dims(mod: nn.Module) -> Tuple[int, int]:
@@ -200,7 +228,20 @@ class FlashLoopConfig:
     loop_cd_rms_mode: str = "global"  # "global" | "per_stream"
     loop_cd_thinking: bool = True
     delta_rms_match: bool = False
+    anchor_dropout: float = 0.0
     control_t1: bool = False
+
+    @classmethod
+    def for_num_layers(cls, num_layers: int, **overrides) -> "FlashLoopConfig":
+        cs, ce, coda_l, taps = default_qwen4_loop_geometry(num_layers)
+        kw = {
+            "core_start": cs,
+            "core_end": ce,
+            "coda_lora_layers": coda_l,
+            "dflash_tap_layers": taps,
+        }
+        kw.update(overrides)
+        return cls(**kw)
 
     def __post_init__(self):
         self.dflash_tap_layers = tuple(int(x) for x in self.dflash_tap_layers)
@@ -228,8 +269,21 @@ class FlashLoopConfig:
         """Build ``FlashLoopConfig`` from either ``version: 3`` or ``looped-qwen4-exp-v1`` metadata."""
         raw_lc = meta.get("loop_config")
         lc = dict(raw_lc) if isinstance(raw_lc, dict) else dict(meta)
-        is_qwen4_v1 = meta.get("format") == "looped-qwen4-exp-v1"
-        if is_qwen4_v1:
+        is_qwen4_v1 = meta.get("format") in ("looped-qwen4-exp-v1", "looped_qwen4_exp_v1")
+        is_mlx_sidecar = meta.get("format") == "mlx_serve_looped_qwen4_exp_v1"
+        if is_mlx_sidecar:
+            lc.setdefault("mode", "gated_workspace")
+            lc.setdefault("s_hat_mode", "rms_match")
+            lc.setdefault("mixer_source", "core_exit")
+            lc.setdefault("loop_cd_rms_mode", "per_stream")
+            if bool(lc.get("strip_zero_loras")) and int(lc.get("coda_lora_layers", 0)) == 0:
+                lc.setdefault("lora_rank", 0)
+                lc.setdefault("coda_lora_rank", 0)
+            gr = int(lc.get("gate_lora_rank", 0))
+            lc.setdefault("router_lora_rank", gr)
+            lc.setdefault("lora_moe_router", gr > 0)
+            lc.setdefault("coda_router_lora_rank", int(lc.get("coda_gate_lora_rank", 0)))
+        elif is_qwen4_v1:
             lc.setdefault("mode", "gated_workspace")
             lc.setdefault("s_hat_mode", "rms_match")
             lc.setdefault("mixer_source", "layer_tap")
@@ -1762,10 +1816,107 @@ class LoopedQwen38Flash(nn.Module):
                 out[k] = vf
         return out
 
-    def load_adapters(self, path: str | Path, strict: bool = True):
-        raw_weights = self._convert_v1_weights_to_v3(
-            dict(mx.load(str(path))), self.cfg.core_start, self.cfg.core_end
+    @staticmethod
+    def _convert_mlx_serve_sidecar_to_v3(
+        raw_weights: Dict[str, mx.array],
+        core_start: int,
+        max_extra: int,
+        *,
+        delta_rms_match: bool,
+        sushi_compat: bool = False,
+    ) -> Dict[str, mx.array]:
+        """Convert pre-folded ``mlx_serve_looped_qwen4_exp_v1`` sidecar (`loop_adapter_mlx.safetensors`)
+        into ``LoopedQwen38Flash`` zero-LoRA / bridge layout.
+        """
+        if "workspace_entry.entry_a_t" not in raw_weights:
+            return raw_weights
+
+        def _safe_atanh(x: mx.array) -> mx.array:
+            xc = mx.clip(x.astype(mx.float32), -0.999999, 0.999999)
+            return 0.5 * mx.log((1.0 + xc) / (1.0 - xc))
+
+        out: Dict[str, mx.array] = {}
+        out["workspace_entry.entry_a"] = raw_weights["workspace_entry.entry_a_t"].astype(mx.float32).T
+        out["workspace_entry.entry_b"] = raw_weights["workspace_entry.entry_b_t"].astype(mx.float32).T
+        out["workspace_entry.norm_a.weight"] = raw_weights["workspace_entry.norm_a.weight"].astype(mx.float32).reshape(-1) + 1.0
+        out["workspace_entry.norm_s.weight"] = raw_weights["workspace_entry.norm_s.weight"].astype(mx.float32).reshape(-1) + 1.0
+
+        pass_ids = sorted(
+            int(k.split(".")[1])
+            for k in raw_weights
+            if k.startswith("pass.") and k.endswith(".workspace_entry.gs_tanh")
         )
+        d_flat = int(out["workspace_entry.norm_a.weight"].shape[0])
+        out["workspace_entry.g_state_base"] = mx.zeros((d_flat,), dtype=mx.float32)
+        out["workspace_entry.g_mix_base"] = mx.zeros((d_flat,), dtype=mx.float32)
+        if max_extra > 0:
+            gs_rows = [mx.zeros((d_flat,), dtype=mx.float32) for _ in range(max_extra)]
+            gm_rows = [mx.zeros((d_flat,), dtype=mx.float32) for _ in range(max_extra)]
+            for p in pass_ids:
+                if 0 <= p - 1 < max_extra:
+                    gs_rows[p - 1] = _safe_atanh(raw_weights[f"pass.{p}.workspace_entry.gs_tanh"].reshape(-1))
+                    gm_raw = raw_weights[f"pass.{p}.workspace_entry.gm"].astype(mx.float32).reshape(-1)
+                    gm_rows[p - 1] = _safe_atanh(gm_raw) if (sushi_compat and delta_rms_match) else gm_raw
+            out["workspace_entry.g_state_pass"] = mx.stack(gs_rows, axis=0)
+            out["workspace_entry.g_state_rem"] = mx.zeros((max_extra, d_flat), dtype=mx.float32)
+            out["workspace_entry.g_mix_pass"] = mx.stack(gm_rows, axis=0)
+            out["workspace_entry.g_mix_rem"] = mx.zeros((max_extra, d_flat), dtype=mx.float32)
+
+        mixer_lids = sorted(
+            int(k.split(".")[1])
+            for k in raw_weights
+            if k.startswith("mixer.") and k.endswith(".norm.weight")
+        )
+        for lid in mixer_lids:
+            pfx = f"core_steps.{lid - core_start}.mixer."
+            out[pfx + "norm.weight"] = raw_weights[f"mixer.{lid}.norm.weight"].astype(mx.float32).reshape(-1) + 1.0
+            out[pfx + "mix_a"] = raw_weights[f"mixer.{lid}.mix_a_t"].astype(mx.float32).T
+            out[pfx + "mix_b"] = raw_weights[f"mixer.{lid}.mix_b_t"].astype(mx.float32).T
+            out[pfx + "gamma"] = mx.zeros((d_flat,), dtype=mx.float32)
+            out[pfx + "delta_kappa"] = mx.zeros((d_flat,), dtype=mx.float32)
+            if max_extra > 0:
+                g_rows = [mx.zeros((d_flat,), dtype=mx.float32) for _ in range(max_extra)]
+                dk_rows = [mx.zeros((d_flat,), dtype=mx.float32) for _ in range(max_extra)]
+                for p in pass_ids:
+                    if 0 <= p - 1 < max_extra:
+                        g_raw = raw_weights[f"pass.{p}.mixer.{lid}.gamma"].astype(mx.float32).reshape(-1)
+                        opd = raw_weights[f"pass.{p}.mixer.{lid}.one_plus_dkappa"].astype(mx.float32).reshape(-1)
+                        g_rows[p - 1] = _safe_atanh(g_raw) if (sushi_compat and delta_rms_match) else g_raw
+                        dk_rows[p - 1] = _safe_atanh(opd - 1.0) if (sushi_compat and delta_rms_match) else (opd - 1.0)
+                out[pfx + "gamma_pass"] = mx.stack(g_rows, axis=0)
+                out[pfx + "gamma_rem"] = mx.zeros((max_extra, d_flat), dtype=mx.float32)
+                out[pfx + "dkappa_pass"] = mx.stack(dk_rows, axis=0)
+                out[pfx + "dkappa_rem"] = mx.zeros((max_extra, d_flat), dtype=mx.float32)
+        return out
+
+    def load_adapters(self, path: str | Path, strict: bool = True):
+        p_obj = Path(path)
+        sushi_compat = False
+        if p_obj.is_dir():
+            cand_st = p_obj / "loop_adapter_mlx.safetensors"
+            cand_js = p_obj / "loop_adapter_mlx.json"
+            if cand_js.is_file():
+                sushi_compat = bool(json.loads(cand_js.read_text(encoding="utf-8")).get("sushi_compat", False))
+            p_obj = cand_st
+        elif p_obj.with_suffix(".json").is_file():
+            try:
+                sushi_compat = bool(json.loads(p_obj.with_suffix(".json").read_text(encoding="utf-8")).get("sushi_compat", False))
+            except Exception:
+                pass
+        loaded = dict(mx.load(str(p_obj)))
+        max_extra = (self.cfg.max_passes - 1) if self.cfg.per_pass_conditioning else 0
+        if "workspace_entry.entry_a_t" in loaded:
+            raw_weights = self._convert_mlx_serve_sidecar_to_v3(
+                loaded,
+                self.cfg.core_start,
+                max_extra,
+                delta_rms_match=self.cfg.delta_rms_match,
+                sushi_compat=sushi_compat,
+            )
+        else:
+            raw_weights = self._convert_v1_weights_to_v3(
+                loaded, self.cfg.core_start, self.cfg.core_end
+            )
         current = self.trainable_state()
         if strict:
             missing = set(current) - set(raw_weights)
@@ -1792,3 +1943,7 @@ class LoopedQwen38Flash(nn.Module):
         self._mark_adapters_dirty()
         self.load_weights(filtered, strict=False)
         mx.eval(self.trainable_parameters())
+
+
+Qwen4MoeLoopConfig = FlashLoopConfig
+LoopedQwen4Moe = LoopedQwen38Flash

@@ -271,16 +271,27 @@ form.onsubmit = async (e) => {
 
 def _build_modes(passes: int) -> Dict[str, Tuple[bool, str]]:
     tag = f"qwen38-next-t{passes}" if passes > 0 else "qwen38-next-base"
+    q4_tag = f"qwen4-35b-t{passes}" if passes > 0 else "qwen4-35b-base"
     return {
         "Looped-Qwen3.8-Flash-Next": (True, "xhigh"),
         "Looped-Qwen3.8-Flash-Next-xhigh": (True, "xhigh"),
-        "Looped-Qwen3.8-Flash-Next-medium": (True, "medium"),
+        "Looped-Qwen3.8-Flash-Next-medium": (True, "high"),
+        "Looped-Qwen3.8-Flash-Next-high": (True, "high"),
         "Looped-Qwen3.8-Flash-Next-low": (True, "low"),
-        "Looped-Qwen3.8-Flash-Next-direct": (False, "low"),
+        "Looped-Qwen3.8-Flash-Next-direct": (False, "off"),
+        "Looped-Qwen4-35B-A3B": (True, "high"),
+        "Looped-Qwen4-35B-A3B-xhigh": (True, "xhigh"),
+        "Looped-Qwen4-35B-A3B-high": (True, "high"),
+        "Looped-Qwen4-35B-A3B-low": (True, "low"),
+        "Looped-Qwen4-35B-A3B-direct": (False, "off"),
         f"{tag}-xhigh": (True, "xhigh"),
-        f"{tag}-medium": (True, "medium"),
+        f"{tag}-medium": (True, "high"),
         f"{tag}-low": (True, "low"),
-        f"{tag}-off": (False, "low"),
+        f"{tag}-off": (False, "off"),
+        f"{q4_tag}-xhigh": (True, "xhigh"),
+        f"{q4_tag}-high": (True, "high"),
+        f"{q4_tag}-low": (True, "low"),
+        f"{q4_tag}-off": (False, "off"),
     }
 
 
@@ -341,9 +352,15 @@ def main() -> None:
     eff_ctx = int(args.context) if args.context is not None else default_ctx
 
     model_spec = args.model
+    exp_layers = 40 if int(lc_meta.get("core_start", 16)) == 12 else 48
     if model_spec == "auto":
-        local_base = find_local_qwen_next_base(ram_gb=ram_gb, explicit_bits=args.bits)
-        model_spec = str(local_base) if local_base is not None else default_hf_repo_for_ram(ram_gb, args.bits)
+        local_base = find_local_qwen_next_base(ram_gb=ram_gb, explicit_bits=args.bits, expected_layers=exp_layers)
+        if local_base is not None:
+            model_spec = str(local_base)
+        elif exp_layers == 40:
+            model_spec = "ddalcu/Qwen4-35B-A3B-MLX-Serve-4bit" if ram_gb < 64 else "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"
+        else:
+            model_spec = default_hf_repo_for_ram(ram_gb, args.bits)
 
     class ServedFlashLoop(LoopedQwen38Flash):
         def make_cache(self):

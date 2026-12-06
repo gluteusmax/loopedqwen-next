@@ -52,9 +52,10 @@ class DualCursorPackedScheduler:
         self.pack_len = int(pack_len)
         self.ret_frac = float(ret_frac) if len(ret_entries) > 0 else 0.0
 
+        eff_long_thresh = min(int(long_threshold), max(1024, int(pack_len) // 2))
         expanded_sup: List[AnchorEntryMeta] = []
         for e in sup_entries:
-            repeats = int(long_upsample_factor) if e.seq_len >= long_threshold else 1
+            repeats = int(long_upsample_factor) if e.seq_len >= eff_long_thresh else 1
             for _ in range(repeats):
                 expanded_sup.append(e)
 
@@ -409,6 +410,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--long-upsample-factor", type=int, default=1)
     ap.add_argument("--per-doc-ce", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--ce-doc-norm", choices=["", "sqrt", "inv", "none"], default="", help="Per-document CE weighting ('sqrt' balances concise vs 20k traces)")
+    ap.add_argument("--focal-d1-gamma", type=float, default=0.0, help="Mild d=1 surprisal focal weight 1 + gamma*tanh(nll_d1/2) on supervised tokens")
     ap.add_argument("--scale-lora-by-out-dim", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--stop-token-ids", type=str, default="248069,248046", help="Comma-separated </think>, <|im_end|> ids")
     ap.add_argument("--train-passes", type=str, default="2,3", help="Pass depths sampled during SFT")
@@ -578,6 +580,13 @@ def main() -> None:
     val_entries = store.entries("val")
     if not sup_entries:
         raise RuntimeError(f"No 'sup' entries found in {args.anchor_store}")
+    over_pack = [e for e in (*sup_entries, *ret_entries, *val_entries) if int(e.seq_len) > int(args.pack_len)]
+    if over_pack:
+        raise SystemExit(
+            f"[sft-init] ERROR: {len(over_pack)} anchor rows exceed --pack-len {args.pack_len} "
+            f"(max seq_len={max(int(e.seq_len) for e in over_pack)}) and would have </think> + final answer silently "
+            f"truncated! Raise --pack-len or cap --max-seq-len <= {args.pack_len}."
+        )
 
     sched = DualCursorPackedScheduler(
         sup_entries,
@@ -662,6 +671,12 @@ def main() -> None:
                 and args.anchor_dropout > 0.0
                 and rng.random() < args.anchor_dropout
             )
+            want_d1_nll = bool(
+                (not args.control_t1)
+                and bucket_kind != "ret"
+                and chosen_T >= 2
+                and (args.prog_w_d1 > 0.0 or args.focal_d1_gamma > 0.0)
+            )
             want_prog_d1 = bool((not args.control_t1) and bucket_kind != "ret" and chosen_T >= 2 and args.prog_w_d1 > 0.0)
             want_prog_prev = bool((not args.control_t1) and bucket_kind != "ret" and chosen_T >= 3 and args.prog_w_prev > 0.0)
             out = model.forward_from_anchor(
@@ -674,16 +689,20 @@ def main() -> None:
                 control_t1=args.control_t1,
                 return_teacher_coda=(args.lam_kl > 0.0 or args.lam_stop > 0.0),
                 track_expert_jaccard=track_j,
-                prog_targets=batch["labels"] if (want_prog_d1 or want_prog_prev) else None,
-                compute_d1_ref_nll=want_prog_d1,
+                prog_targets=batch["labels"] if (want_d1_nll or want_prog_prev) else None,
+                compute_d1_ref_nll=want_d1_nll,
                 compute_prev_ref_nll=want_prog_prev,
             )
             # Retention draws use pure teacher KL (`ce_mask=0`); supervised draws use per-doc CE + ProgMargin + KL + stop guard
-            ce_mask = (
-                torch.zeros_like(batch["ce_weights"], dtype=torch.float32)
-                if bucket_kind == "ret"
-                else batch["ce_weights"]
-            )
+            if bucket_kind == "ret":
+                ce_mask = torch.zeros_like(batch["ce_weights"], dtype=torch.float32)
+            elif args.focal_d1_gamma > 0.0 and out.d1_valid_nll is not None:
+                ce_mask = batch["ce_weights"].clone()
+                valid_pos = batch["labels"] != -100
+                focal_mult = 1.0 + float(args.focal_d1_gamma) * torch.tanh(out.d1_valid_nll.detach().float() / 2.0)
+                ce_mask[valid_pos] = ce_mask[valid_pos] * focal_mult
+            else:
+                ce_mask = batch["ce_weights"]
             res = chunked_head_ce_kl_stop(
                 out.last_hidden_state,
                 model.lm_head.weight,
