@@ -1227,13 +1227,42 @@ class LoopedQwen4Exp(nn.Module):
         if lora_only:
             lora_suffixes = (".lora_a", ".lora_b", ".pass_delta", ".rem_delta")
             copied = 0
+            shape_skipped: List[str] = []  # in both, different shape -> model keeps its init
+            no_donor: List[str] = []  # LoRA tensor in the model, absent from the donor -> model keeps its init
             with torch.no_grad():
                 for k, p in param_map.items():
-                    if k.endswith(lora_suffixes) and k in loaded and tuple(loaded[k].shape) == tuple(p.shape):
+                    if not k.endswith(lora_suffixes):
+                        continue
+                    if k not in loaded:
+                        no_donor.append(k)
+                    elif tuple(loaded[k].shape) != tuple(p.shape):
+                        shape_skipped.append(k)
+                    else:
                         p.copy_(loaded[k].to(device=p.device, dtype=p.dtype))
                         copied += 1
+            donor_unused = sorted(k for k in loaded if k.endswith(lora_suffixes) and k not in param_map)
+            if shape_skipped or no_donor or donor_unused:
+                lines = [
+                    f"[load_loop_checkpoint] WARNING: LoRA warm-start from {ckpt_path} is PARTIAL: copied {copied} LoRA tensors; "
+                    f"{len(shape_skipped)} skipped for shape mismatch; {len(no_donor)} model LoRA tensors have no donor tensor; "
+                    f"{len(donor_unused)} donor LoRA tensors are unused. Tensors that were not copied keep their init values."
+                ]
+                if shape_skipped:
+                    k0 = sorted(shape_skipped)[0]
+                    lines.append(
+                        f"    shape mismatch, e.g. {k0}: donor {tuple(loaded[k0].shape)} vs model {tuple(param_map[k0].shape)} "
+                        f"(the LoRA ranks / --gate-lora-rank must equal the donor's)"
+                    )
+                if no_donor:
+                    lines.append(f"    no donor tensor, e.g. {sorted(no_donor)[0]}")
+                if donor_unused:
+                    lines.append(f"    donor tensor unused, e.g. {donor_unused[0]} (this model has no LoRA there)")
+                print("\n".join(lines), flush=True)
             meta = dict(meta)
             meta["warmstart_lora_copied_tensors"] = copied
+            meta["warmstart_lora_shape_mismatch_tensors"] = len(shape_skipped)
+            meta["warmstart_lora_missing_in_donor_tensors"] = len(no_donor)
+            meta["warmstart_lora_donor_unused_tensors"] = len(donor_unused)
         else:
             missing = set(param_map.keys()) - set(loaded.keys())
             unexpected = set(loaded.keys()) - set(param_map.keys())

@@ -181,13 +181,15 @@ UV_BIN="\$(command -v uv || true)"
 if [ -z "\$UV_BIN" ]; then
     curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="/workspace/uvbin" UV_NO_MODIFY_PATH=1 sh >/dev/null 2>&1 && UV_BIN="/workspace/uvbin/uv" || true
 fi
+# transformers is capped below 5.26: 5.26.0 changed the qwen4_exp QSA indexer/cache
+# internals this repo patches (src/looped_qwen_next/h200_kernels.py) and crashes on the first forward.
 if [ -n "\$UV_BIN" ]; then
     "\$UV_BIN" pip install --python "\$PY_BIN" --system --break-system-packages --quiet \
-        "transformers>=5.24.0" "huggingface_hub[hf_transfer,hf_xet]>=1.0.0" safetensors numpy einops || finish 11
+        "transformers>=5.24.0,<5.26" "huggingface_hub[hf_transfer,hf_xet]>=1.0.0" safetensors numpy einops || finish 11
     "\$UV_BIN" pip install --python "\$PY_BIN" --system --break-system-packages --no-deps --reinstall --quiet "fla-core==0.4.0" "flash-linear-attention==0.4.0" || true
 else
     "\$PY_BIN" -m pip install --break-system-packages --quiet --upgrade \
-        "transformers>=5.24.0" "huggingface_hub[hf_transfer,hf_xet]>=1.0.0" safetensors numpy einops || finish 11
+        "transformers>=5.24.0,<5.26" "huggingface_hub[hf_transfer,hf_xet]>=1.0.0" safetensors numpy einops || finish 11
     "\$PY_BIN" -m pip install --break-system-packages --no-deps --force-reinstall --quiet "fla-core==0.4.0" "flash-linear-attention==0.4.0" || true
 fi
 

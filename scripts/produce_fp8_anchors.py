@@ -39,7 +39,7 @@ def compute_think_token_mask(input_ids: torch.Tensor, think_start_id: int, think
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Produce SHA-256 verified Boundary-16 FP8 anchors")
-    ap.add_argument("--model-path", type=str, required=True)
+    ap.add_argument("--model-path", type=str, required=True, help="Local model directory (config.json + weight shards); a Hugging Face repo id is NOT downloaded for you")
     ap.add_argument("--rows-jsonl", type=str, required=True, help="Verified tokenized rows JSONL")
     ap.add_argument("--anchor-store", type=str, required=True)
     ap.add_argument("--core-start", type=int, default=16)
@@ -51,13 +51,20 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    model_cfg_file = Path(args.model_path) / "config.json"
+    if not model_cfg_file.is_file():
+        raise SystemExit(
+            f"[anchor-init] ERROR: --model-path must be a local model directory containing config.json, "
+            f"but {model_cfg_file} does not exist. A Hugging Face repo id is not downloaded automatically: "
+            f"fetch the model first (e.g. `hf download Qwen/Qwen3.8-Flash-Next-FP8 --local-dir <dir>`) and pass that directory."
+        )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
 
     # Auto-detect VRAM: on >=115 GB H200/B200 (48L Flash-Next) or >=65 GB H100/NVL (40L Qwen4-35B-A3B, 20.5 GiB PLE + 10.5 GiB L0..11),
     # keep PLE in HBM; otherwise park PLE in host RAM so Prelude runs cleanly on any GPU!
-    raw_cfg = json.loads((Path(args.model_path) / "config.json").read_text(encoding="utf-8"))
+    raw_cfg = json.loads(model_cfg_file.read_text(encoding="utf-8"))
     n_layers_cfg = int(raw_cfg.get("text_config", raw_cfg).get("num_hidden_layers", 48))
     ple_hbm_floor = 65.0 if n_layers_cfg <= 40 else 115.0
     vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0

@@ -140,6 +140,14 @@ GPU_COUNT=0
 PER_GPU_MB=0
 GPU_NAME="none"
 if command -v nvidia-smi >/dev/null 2>&1; then
+  # A failing nvidia-smi (driver/library mismatch, no device access) used to read as "0 GPUs" and pick
+  # the CPU-less FP8 default; say so instead.
+  if ! NVSMI_OUT="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>&1)"; then
+    echo "ERROR: nvidia-smi is on PATH but failed, so GPU count and VRAM cannot be detected:" >&2
+    printf '%s\n' "$NVSMI_OUT" | head -n 5 | sed 's/^/         /' >&2
+    echo "       Check the NVIDIA driver (run 'nvidia-smi' by hand) and re-run this installer." >&2
+    exit 1
+  fi
   GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
   [[ "$GPU_COUNT" =~ ^[0-9]+$ ]] || GPU_COUNT=0
   if (( GPU_COUNT > 0 )); then
@@ -184,10 +192,16 @@ if [[ "$MODEL_CHOICE" == "auto" ]]; then
     [[ -z "$GPU_MEM_UTIL" ]] && GPU_MEM_UTIL="0.92"
     [[ -z "$MAX_MODEL_LEN" ]] && MAX_MODEL_LEN="24576"
   else
-    BASE_MODEL="Qwen/Qwen3.8-Flash-Next-FP8"
-    [[ "$TP_SIZE" == "auto" ]] && TP_SIZE="1"
-    [[ -z "$GPU_MEM_UTIL" ]] && GPU_MEM_UTIL="0.95"
-    [[ -z "$MAX_MODEL_LEN" ]] && MAX_MODEL_LEN="26624"
+    # GPUs were detected but match none of the configurations above. This used to fall through to
+    # FP8 at TP=1, which cannot fit and fails with an out-of-memory error at model load.
+    echo "ERROR: Detected ${GPU_COUNT}x ${GPU_NAME} with ${PER_GPU_GB} GB VRAM each, which is below the minimum for auto-selection:" >&2
+    echo "         1x >= 135 GB        -> FP8, TP=1" >&2
+    echo "         2x >= 75 GB each    -> FP8, TP=2" >&2
+    echo "         1x >= 75 GB         -> NVFP4, TP=1" >&2
+    echo "         2x >= 44 GB each    -> NVFP4, TP=2" >&2
+    echo "       To proceed anyway, choose the model explicitly (--fp8, --nvfp4, --bf16 or --model <repo|dir>)" >&2
+    echo "       and set --tp, --gpu-mem and --max-model-len yourself." >&2
+    exit 1
   fi
 elif [[ "$MODEL_CHOICE" == "fp8" ]]; then
   BASE_MODEL="Qwen/Qwen3.8-Flash-Next-FP8"
@@ -227,7 +241,7 @@ fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "[dry-run] Planned launch command:"
-  echo "  VLLM_LOOPED_CKPT='${CKPT_SPEC}' VLLM_LOOPED_NUM_PASSES=${NUM_PASSES} VLLM_LOOPED_CD_OMEGA=${CD_OMEGA} \\"
+  echo "  VLLM_LOOPED_CKPT='${CKPT_SPEC}' VLLM_LOOPED_NUM_PASSES=${NUM_PASSES} VLLM_LOOPED_CD_OMEGA=${CD_OMEGA} VLLM_LOOPED_CD_REF=\${VLLM_LOOPED_CD_REF:-first} \\"
   echo "  vllm serve ${BASE_MODEL} --trust-remote-code --hf-overrides '{\"architectures\":[\"LoopedQwen4ExpForCausalLM\"]}' \\"
   echo "    --engram-config '{\"cpu_offload\": true}' --attention-config '{\"indexer_kv_dtype\": \"fp8\"}' \\"
   echo "    --additional-config '{\"gdn_prefill_backend\": \"triton\"}' --compilation-config '{\"mode\": 0, \"cudagraph_mode\": \"FULL_DECODE_ONLY\"}' \\"

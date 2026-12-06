@@ -82,9 +82,17 @@ Never let `210` LoRA matrices race zero-initialized gates from Step 0:
 
 - **Phase A — Pure Recurrence Scaffold Warmup (`150` steps, *all Core & Coda LoRAs frozen at zero*):**
   - Train **only** `WorkspaceEntry` + `CrossPassMixers`.
-  - Parameter groups:
-    * Elementwise gates (`g_state_*`, `g_mix_*`, `gamma_*`, `dkappa_*`): **`lr = 5e-3`, `weight_decay = 0.0`** (`150` steps gives up to `0.75` raw gate travel → `tanh(0.75) ≈ 63%` carry!).
-    * Low-rank projections (`entry_a/b`, `mix_a/b`, `norm_*`): **`lr = 5e-4`, `weight_decay = 0.01`**.
+  - Parameter groups, as implemented in `LoopedQwen4Exp.parameter_groups` (`src/looped_qwen_next/model.py`). Peak LRs are for the §4 commands (`--lr 2.5e-4 --gate-lr-mult 10`); **only `g_state_base` gets the gate multiplier**:
+
+    | Parameter group | LR rule | Peak LR | `weight_decay` |
+    |---|---|---:|---:|
+    | `g_state_base` | `lr × gate_lr_mult` | **`2.5e-3`** | `0.0` |
+    | `g_mix_base` | `lr` | `2.5e-4` | `0.0` |
+    | Mixer `gamma` | `lr / sqrt(n_mixers)` (`4` mixers) | `1.25e-4` | `0.0` |
+    | `*_pass` / `*_rem` gate offsets, `delta_kappa*`, `GroupedRMSNorm` weights, LoRA `pass_delta` / `rem_delta` | `0.4 × lr` | `1e-4` | `0.0` |
+    | Low-rank projections (`entry_a/b`, `mix_a/b`) | `lr` | `2.5e-4` | `0.01` |
+
+    With these values and the trainer's warmup + cosine schedule, `150` Phase-A steps give at most `~0.31` raw `g_state` travel → `tanh(0.31) ≈ 30%` carry. The `5e-3` gate LR (up to `~0.63` raw travel → `~56%` carry at step `150`) that earlier versions of this guide quoted corresponds to `--gate-lr-mult 20`, which is untested.
   - Because **zero** LoRA parameters are active in Phase A, **100% of any NLL / KL improvement over `T=1` must come through genuine multi-pass state transfer** (`nll_anchor_only_t2 == nll_base_t1` identically throughout Phase A!).
 - **Phase B — Joint Refinement with Frozen Readout & Stochastic Anchor Dropout (`200` steps):**
   - Unfreeze Core `L16..31` LoRAs + MoE router `mlp.gate` LoRAs + early Coda `L32..39` LoRAs at **`lora_lr = 3e-5` × $\sqrt{2560 / d_{\text{out}}}$**.
@@ -126,24 +134,34 @@ All `v4` Wide-Open-Channel primitives (`--delta-rms-match`, `--freeze-lora-steps
 * **Two clean paths on `1× H200` (`~$3.80/hr`) or `2× 80–96 GB` GPUs:**
   1. **Option A — Fast Surgical Open-Channel Tune on an Existing Adapter (`140` steps, `~2.2h`, `~$8–$10`) [Try First]:**
      `--warmstart-lora` copies `core_lora` (`L16..31`) + early `coda_lora` (`L32..39`) from `sliderforthewin/Looped-Qwen3.8-Flash-Next` (`ckpt_final` or `sft_v21_direct`) or `alesha-pro/Looped-Qwen3.8-Flash-Next`, **drops `L40..47` readout LoRAs**, and initializes fresh `v4` RMS-matched `workspace_entry` + `cross_pass_mixers`. Steps `1..70` freeze the LoRAs so `entry` + `mixers` learn to route `s_0` into the existing Core LoRAs; Steps `71..140` co-adapt at low `lora_lr` with `25%` anchor-carry dropout.
+     - **Match the donor's router LoRA rank:** `--warmstart-lora` only copies LoRA tensors whose shapes match the model you are building; everything else keeps its fresh init. `--gate-lora-rank` must therefore equal the donor's router rank — `ckpt_final` uses router rank `16`, `sft_v21_direct/ckpt_0024` uses `8`. (`ckpt_final` also carries Coda-router LoRAs, `coda_router_lora_rank: 16`; the trainer has no flag for a Coda router rank, so those are not carried over.) Check the warm-start line the trainer prints at start-up — it reports how many LoRA tensors were copied — before letting the run go.
      - **Hard Gate at Step 70 / 140:** Require `mean_abs_tanh_gs >= 0.20` and held-out `state_gain_t2 = nll_anchor_only_t2 - nll_t2 >= +0.025` nats.
+     - **Note on reaching `0.20`:** AdamW cannot move a coordinate further than roughly the sum of its learning rates. With the Step 2A flags below (`--lr 2.5e-4 --gate-lr-mult 10`, `25` warmup steps, cosine over `140` steps) that sum for `g_state_base` is `≈ 0.134` at step `70` and `≈ 0.192` at step `140`, which bounds `|tanh(g_state)|` to about `0.13` and `0.19`. The `0.20` gate is therefore not reachable in the 2A run as written. `--gate-lr-mult 20` is the way to get the `5e-3` gate LR this guide originally intended, but it is untested.
   2. **Option B — Clean `v4` Two-Phase Run from Scratch (`350` steps = `150` LoRA-frozen + `200` joint, `~5.5h`, `~$21–$25`):**
      Zero legacy `anchor`-conditioned bias in `core_lora`. Run this directly for a publication-clean baseline + matched `--control-t1` arm, or as the immediate fallback if `v3`'s `anchor`-adapted `core_lora` resists `s_0` at Option A's Step-70 gate.
 
 ```bash
 git clone https://github.com/jasontitus/loopedqwen-next.git && cd loopedqwen-next
 
+# Step 0 (Once): Download the base model. --model-path must be a LOCAL directory (the scripts read
+#   <model-path>/config.json directly; a Hugging Face repo id is not resolved for you).
+#   (cloud/run_pod_sft.sh instead fetches only the shards each stage needs via download_fp8_shards_selective.)
+export MODEL_DIR=/workspace/models/Qwen3.8-Flash-Next-FP8
+hf download Qwen/Qwen3.8-Flash-Next-FP8 --local-dir "$MODEL_DIR"
+
 # Step 1 (Once): Produce Boundary-16 anchors (unloads Prelude L0..15 + 51.2B PLE -> 87.9 GiB VRAM):
-python3 scripts/produce_fp8_anchors.py \
-  --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
-  --dataset data/train_v21_tokenized.jsonl \
-  --out-dir /workspace/anchors_v4
+PYTHONPATH=src python3 scripts/produce_fp8_anchors.py \
+  --model-path "$MODEL_DIR" \
+  --rows-jsonl data/train_v21_tokenized.jsonl \
+  --anchor-store /workspace/anchors_v4
 
 # Step 2A (FAST SURGICAL TUNE, ~2.2h / ~$9 on 1x H200):
 #   Warm-starts L16..39 LoRAs from existing adapter, drops L40..47 readout LoRAs,
-#   trains fresh v4 RMS-matched entry/mixers for 70 frozen steps + 70 joint steps:
+#   trains fresh v4 RMS-matched entry/mixers for 70 frozen steps + 70 joint steps.
+#   --gate-lora-rank must equal the donor's router LoRA rank (16 for ckpt_final; 8 for sft_v21_direct/ckpt_0024).
+#   --mixer-source core_exit: required for export (scripts/check_loop_sidecar.py rejects the default layer_tap).
 PYTHONPATH=src python3 scripts/train_fp8_sft.py \
-  --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
+  --model-path "$MODEL_DIR" \
   --anchor-store /workspace/anchors_v4 \
   --out-dir runs/v4_surgical_tune \
   --warmstart-lora sliderforthewin/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors \
@@ -151,25 +169,28 @@ PYTHONPATH=src python3 scripts/train_fp8_sft.py \
   --freeze-lora-steps 70 \
   --anchor-dropout 0.25 \
   --lr 2.5e-4 --gate-lr-mult 10.0 --warmup-steps 25 --lora-lr 1.5e-5 \
-  --coda-lora-layers 8 --gate-lora-rank 8 \
+  --coda-lora-layers 8 --gate-lora-rank 16 --mixer-source core_exit \
   --steps 140 --eval-every 35 --abort-check-step 70 --abort-min-loop-gain 0.015
 
 # Step 2B (CLEAN v4 FULL TRAIN FROM SCRATCH, ~5.5h / ~$21 on 1x H200):
-#   150 LoRA-frozen scaffold steps -> 200 joint steps with L40..47 frozen:
+#   150 LoRA-frozen scaffold steps -> 200 joint steps with L40..47 frozen.
+#   --abort-check-step 200: the default (75) would run the loop_gain_t2 budget guard inside the
+#   LoRA-frozen Phase A; 200 is the first eval after the LoRAs unfreeze (0 disables the guard).
+#   --mixer-source core_exit: required for export (scripts/check_loop_sidecar.py rejects the default layer_tap).
 PYTHONPATH=src python3 scripts/train_fp8_sft.py \
-  --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
+  --model-path "$MODEL_DIR" \
   --anchor-store /workspace/anchors_v4 \
   --out-dir runs/v4_open_channel \
   --delta-rms-match \
   --freeze-lora-steps 150 \
   --anchor-dropout 0.25 \
   --lr 2.5e-4 --gate-lr-mult 10.0 --warmup-steps 25 --lora-lr 2.5e-5 \
-  --coda-lora-layers 8 --gate-lora-rank 8 \
-  --steps 350 --eval-every 50
+  --coda-lora-layers 8 --gate-lora-rank 8 --mixer-source core_exit \
+  --steps 350 --eval-every 50 --abort-check-step 200
 
 # Step 3 (Optional Publication Control): Matched Standalone T=1 LoRA (same data, rank, steps):
 PYTHONPATH=src python3 scripts/train_fp8_sft.py \
-  --model-path Qwen/Qwen3.8-Flash-Next-FP8 \
+  --model-path "$MODEL_DIR" \
   --anchor-store /workspace/anchors_v4 \
   --out-dir runs/v4_matched_t1_lora \
   --control-t1 \

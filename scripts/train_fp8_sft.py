@@ -31,7 +31,7 @@ from torch.nn.utils import clip_grad_norm_
 from looped_qwen_next.anchor_store import AnchorEntryMeta, BoundaryAnchorStore
 from looped_qwen_next.h200_kernels import align_up, pack_documents_4tok_aligned
 from looped_qwen_next.loop_math import LoopNextConfig, chunked_head_ce_kl_stop
-from looped_qwen_next.model import LoopedQwen4Exp
+from looped_qwen_next.model import LoopedQwen4Exp, resolve_checkpoint_spec
 
 
 class DualCursorPackedScheduler:
@@ -325,9 +325,74 @@ def cosine_lr_mult(step: int, total_steps: int, warmup_steps: int, min_ratio: fl
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
 
 
+# Loop-config fields that change the adapter's tensors or its forward math. `--resume` must match the checkpoint on these.
+RESUME_STRUCTURAL_FIELDS = (
+    "core_start",
+    "core_end",
+    "hc_count",
+    "hidden_size",
+    "mixer_layers",
+    "mixer_source",
+    "s_hat_mode",
+    "delta_rms_match",
+    "entry_rank",
+    "mixer_rank",
+    "lora_rank",
+    "lora_alpha",
+    "coda_lora_rank",
+    "coda_lora_layers",
+    "gate_lora_rank",
+    "coda_gate_lora_rank",
+    "per_pass_conditioning",
+    "max_passes",
+)
+
+
+def check_resume_loop_config(resume_spec: str, loop_cfg: LoopNextConfig) -> None:
+    """Exit if the `--resume` checkpoint's stored loop config differs structurally from the CLI-derived one.
+
+    `--resume` loads weights non-strictly and builds the model from the command line only, so a mismatch
+    (e.g. a `--delta-rms-match` checkpoint resumed without the flag) would otherwise silently run different math.
+    """
+    ckpt_path, meta_path = resolve_checkpoint_spec(resume_spec)
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.exists()) else {}
+    if not isinstance(meta.get("loop_config"), dict):
+        print(
+            f"[sft-init] WARNING: {ckpt_path} has no stored loop config (no .json beside it, or no 'loop_config' in it), so --resume cannot check "
+            f"that the command-line flags match the checkpoint.",
+            flush=True,
+        )
+        return
+    stored = LoopNextConfig.from_dict(meta)
+    recorded = set(meta["loop_config"])
+    if "router_lora_rank" in recorded:
+        recorded.add("gate_lora_rank")
+    if "coda_router_lora_rank" in recorded:
+        recorded.add("coda_gate_lora_rank")
+    mismatches = []
+    for name in RESUME_STRUCTURAL_FIELDS:
+        ck_val, cli_val = getattr(stored, name), getattr(loop_cfg, name)
+        if ck_val != cli_val:
+            note = "" if name in recorded else " (not recorded in the checkpoint JSON; default for its format)"
+            mismatches.append(f"    {name}: checkpoint={ck_val!r}{note}, command line={cli_val!r}")
+    if mismatches:
+        raise SystemExit(
+            f"[sft-init] ERROR: --resume checkpoint {ckpt_path} was saved with a different loop config than this command line builds:\n"
+            + "\n".join(mismatches)
+            + "\n  --resume loads weights non-strictly, so these differences would silently change the forward math or leave "
+            "tensors at their init values.\n  Re-run with flags that match the checkpoint (--delta-rms-match, --core-start, --core-end, "
+            "--mixer-layers, --mixer-source, --coda-lora-layers, --gate-lora-rank), or use --warmstart-lora to reuse only its LoRA tensors."
+        )
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Looped Qwen3.8-Flash-Next FP8 SFT Trainer")
-    ap.add_argument("--model-path", type=str, required=True, help="Local path or HF id for Qwen3.8-Flash-Next-FP8")
+    ap.add_argument(
+        "--model-path",
+        type=str,
+        required=True,
+        help="Local directory holding Qwen3.8-Flash-Next-FP8 (config.json + weight shards); a Hugging Face repo id is NOT downloaded for you",
+    )
     ap.add_argument("--anchor-store", type=str, required=True, help="Boundary-16 anchor directory")
     ap.add_argument("--out-dir", type=str, required=True, help="Run output & checkpoint directory")
     ap.add_argument("--steps", type=int, default=300, help="Optimizer steps (at 49k tok/step, 300 = 14.7M tok)")
@@ -350,7 +415,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--delta-rms-match", action="store_true", help="v4 RMS-matched cross-pass delta scaling + 1/sqrt(r) B-init + tanh(gm/gamma/dkappa)")
     ap.add_argument("--freeze-lora-steps", type=int, default=0, help="v4 Phase A scaffold-only warmup: keep Core/Coda LoRAs frozen for first N steps")
     ap.add_argument("--anchor-dropout", type=float, default=0.0, help="v4 Phase B probability of forcing full s_hat carry in WorkspaceEntry")
-    ap.add_argument("--resume", type=str, default="", help="Optional full adapter safetensors checkpoint to resume from")
+    ap.add_argument(
+        "--resume",
+        type=str,
+        default="",
+        help="Optional full adapter safetensors checkpoint to load weights from (weights only: optimizer state, step and schedule restart; "
+        "the loop-config flags must match the checkpoint)",
+    )
     ap.add_argument(
         "--warmstart-lora",
         type=str,
@@ -374,6 +445,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    model_cfg_file = Path(args.model_path) / "config.json"
+    if not model_cfg_file.is_file():
+        raise SystemExit(
+            f"[sft-init] ERROR: --model-path must be a local model directory containing config.json, "
+            f"but {model_cfg_file} does not exist. A Hugging Face repo id is not downloaded automatically: "
+            f"fetch the model first (e.g. `hf download Qwen/Qwen3.8-Flash-Next-FP8 --local-dir <dir>`) and pass that directory."
+        )
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     random.seed(args.seed)
@@ -385,8 +463,25 @@ def main() -> None:
 
     from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
 
-    raw_cfg = json.loads((Path(args.model_path) / "config.json").read_text(encoding="utf-8"))
+    raw_cfg = json.loads(model_cfg_file.read_text(encoding="utf-8"))
     n_layers_cfg = int(raw_cfg.get("text_config", raw_cfg).get("num_hidden_layers", 48))
+    # Frozen-readout guard: LoopedQwen4Exp clamps the Coda LoRA range to the model depth without a word,
+    # so an over-long range used to train LoRA right up to lm_head (e.g. the 48-layer defaults on a 40-layer model).
+    lora_reach = args.core_end + args.coda_lora_layers
+    if lora_reach > n_layers_cfg:
+        raise SystemExit(
+            f"[sft-init] ERROR: --core-end {args.core_end} + --coda-lora-layers {args.coda_lora_layers} = {lora_reach}, but this model has "
+            f"only {n_layers_cfg} layers. The Coda LoRA range would be silently clamped to L{args.core_end}..{n_layers_cfg - 1}, leaving no "
+            f"frozen readout layer under lm_head. Choose --core-end / --coda-lora-layers so that their sum is at most {n_layers_cfg - 1}."
+        )
+    if lora_reach == n_layers_cfg:
+        bar = "!" * 100
+        print(
+            f"{bar}\n[sft-init] WARNING: --core-end {args.core_end} + --coda-lora-layers {args.coda_lora_layers} = {lora_reach} = model depth. "
+            f"LoRA layers reach L{n_layers_cfg - 1}, so NO frozen readout layer is left under lm_head.\n"
+            f"[sft-init] WARNING: lower --coda-lora-layers unless you intend to train the readout.\n{bar}",
+            flush=True,
+        )
     pin_all_floor = 75.0 if n_layers_cfg <= 40 else 125.0
     vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
     pin_spec = args.pin_layers
@@ -440,8 +535,14 @@ def main() -> None:
             flush=True,
         )
     elif args.resume:
+        check_resume_loop_config(args.resume, loop_cfg)
         model.load_loop_checkpoint(args.resume, strict=False)
         print(f"[sft-init] Resumed adapter weights from {args.resume}", flush=True)
+        print(
+            "[sft-init] NOTE: --resume restores adapter weights only. Optimizer state, the step counter and the LR schedule "
+            "(warmup, --freeze-lora-steps) restart from step 1.",
+            flush=True,
+        )
     model.unload_prelude_and_ple()
 
     if args.run_h200_gate:
