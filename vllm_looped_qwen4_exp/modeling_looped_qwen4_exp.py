@@ -510,7 +510,11 @@ def attach_or_update_qwen4_layer_loras(
         if pu is not None:
             _install(sh, "up_proj", [(0, sh_inter_local, pu[0], pu[1])])
     if pd is not None:
-        _install(sh, "down_proj", [(0, rcfg.hidden_size, pd[0], pd[1])], row_allreduce=is_row_tp)
+        # Shared experts can return TP-local partial sums for the MoE runner to
+        # reduce. Summing the LoRA intermediate here would count it once per rank.
+        down_base = sh.down_proj.base if isinstance(sh.down_proj, SlicedLoRALinear) else sh.down_proj
+        reduce_lora = is_row_tp and bool(getattr(down_base, "reduce_results", True))
+        _install(sh, "down_proj", [(0, rcfg.hidden_size, pd[0], pd[1])], row_allreduce=reduce_lora)
 
     # 3. MoE Router LoRA (`mlp.gate.lora_proj` in v1 or `mlp.gate` in v3; replicated across TP)
     pr = _fold("mlp.gate.lora_proj", "none")
