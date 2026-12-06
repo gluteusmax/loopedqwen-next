@@ -30,10 +30,10 @@ def compute_think_token_mask(input_ids: torch.Tensor, think_start_id: int, think
         tok = ids[pos]
         if tok == think_start_id:
             in_think = True
+        elif tok == think_end_id:
+            in_think = False
         if in_think and pos >= max(0, prompt_len - 1):
             mask[pos] = True
-        if tok == think_end_id:
-            in_think = False
     return torch.tensor(mask, dtype=torch.bool)
 
 

@@ -408,19 +408,31 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ret-frac", type=float, default=0.25)
     ap.add_argument("--long-upsample-factor", type=int, default=1)
     ap.add_argument("--per-doc-ce", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--ce-doc-norm", choices=["", "sqrt", "inv", "none"], default="", help="Per-document CE weighting ('sqrt' balances concise vs 20k traces)")
     ap.add_argument("--scale-lora-by-out-dim", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--stop-token-ids", type=str, default="248069,248046", help="Comma-separated </think>, <|im_end|> ids")
     ap.add_argument("--train-passes", type=str, default="2,3", help="Pass depths sampled during SFT")
     ap.add_argument("--control-t1", action="store_true", help="Train matched T=1 control adapter")
     ap.add_argument("--delta-rms-match", action="store_true", help="v4 RMS-matched cross-pass delta scaling + 1/sqrt(r) B-init + tanh(gm/gamma/dkappa)")
     ap.add_argument("--freeze-lora-steps", type=int, default=0, help="v4 Phase A scaffold-only warmup: keep Core/Coda LoRAs frozen for first N steps")
+    ap.add_argument("--phase-b-lora-warmup", type=int, default=10, help="Linear warmup steps for Core/Coda LoRAs after Phase-A unfreeze")
     ap.add_argument("--anchor-dropout", type=float, default=0.0, help="v4 Phase B probability of forcing full s_hat carry in WorkspaceEntry")
+    ap.add_argument("--prog-w-d1", type=float, default=0.0, help="Per-document <think> progressive margin weight vs detached d=1")
+    ap.add_argument("--prog-m-d1", type=float, default=0.020, help="Per-document <think> progressive margin target (nats/tok) vs d=1")
+    ap.add_argument("--prog-w-prev", type=float, default=0.0, help="Per-document <think> progressive margin weight vs detached T-1")
+    ap.add_argument("--prog-m-prev", type=float, default=0.010, help="Per-document <think> progressive margin target (nats/tok) vs T-1")
     ap.add_argument(
         "--resume",
         type=str,
         default="",
         help="Optional full adapter safetensors checkpoint to load weights from (weights only: optimizer state, step and schedule restart; "
         "the loop-config flags must match the checkpoint)",
+    )
+    ap.add_argument(
+        "--warmstart-scaffold",
+        type=str,
+        default="",
+        help="Warm-start HCWorkspaceEntry + CrossPassMixers from an existing checkpoint (e.g. ckpt_best) while keeping fresh zero-init LoRAs",
     )
     ap.add_argument(
         "--warmstart-lora",
@@ -534,6 +546,13 @@ def main() -> None:
             f"Core/Coda LoRA tensors from {args.warmstart_lora} (entry & mixers kept fresh; L{args.core_end + args.coda_lora_layers}..{n_layers_tot - 1} frozen)",
             flush=True,
         )
+    elif args.warmstart_scaffold:
+        wmeta = model.load_loop_checkpoint(args.warmstart_scaffold, strict=False, scaffold_only=True)
+        print(
+            f"[sft-init] Scaffold warm-start: copied {wmeta.get('warmstart_scaffold_copied_tensors', 0)} "
+            f"entry/mixer tensors from {args.warmstart_scaffold} (Core/Coda LoRAs kept fresh zero-init)",
+            flush=True,
+        )
     elif args.resume:
         check_resume_loop_config(args.resume, loop_cfg)
         model.load_loop_checkpoint(args.resume, strict=False)
@@ -573,6 +592,15 @@ def main() -> None:
         scale_lora_by_out_dim=args.scale_lora_by_out_dim,
     )
     opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8)
+    state_gate_pg = next((pg for pg in opt.param_groups if pg.get("group_name") == "gates_state"), None)
+    if state_gate_pg is not None:
+        expected_gs_lr = float(args.lr) * float(args.gate_lr_mult)
+        assert abs(float(state_gate_pg["base_lr"]) - expected_gs_lr) <= 1e-12, (
+            f"gates_state base_lr {state_gate_pg['base_lr']} != expected {expected_gs_lr}"
+        )
+    state_gate_set = {id(p) for p in (state_gate_pg["params"] if state_gate_pg else [])}
+    state_gate_only = [p for p in gate_params if id(p) in state_gate_set]
+    other_gate_only = [p for p in gate_params if id(p) not in state_gate_set]
 
     model.train()
     rng = random.Random(args.seed + 100)
@@ -597,7 +625,7 @@ def main() -> None:
                 cosine_lr_mult(
                     step - 1 - args.freeze_lora_steps,
                     max(1, args.steps - args.freeze_lora_steps),
-                    min(args.warmup_steps, max(1, (args.steps - args.freeze_lora_steps) // 6)),
+                    max(1, int(args.phase_b_lora_warmup)),
                 )
                 if args.freeze_lora_steps > 0 and not args.control_t1
                 else lr_mult
@@ -608,14 +636,20 @@ def main() -> None:
             pg["lr"] = pg["base_lr"] * (lora_mult if is_lora_pg else lr_mult)
 
         opt.zero_grad(set_to_none=True)
-        tot_loss = tot_ce = tot_kl = tot_stop = 0.0
+        tot_loss = tot_ce = tot_kl = tot_stop = tot_prog = 0.0
         tot_valid = 0
         chosen_T = 1 if args.control_t1 else rng.choice(pass_choices)
 
         for _ in range(args.grad_accum):
             bucket_kind, docs, _ = sched.next_bin()
             batch = collate_packed_anchor_bin(
-                store, docs, args.pack_len, loop_cfg.stream_dim, device, per_doc_ce=args.per_doc_ce
+                store,
+                docs,
+                args.pack_len,
+                loop_cfg.stream_dim,
+                device,
+                per_doc_ce=args.per_doc_ce,
+                ce_doc_norm=args.ce_doc_norm,
             )
             track_j = step % 25 == 0
             force_carry_mb = bool(
@@ -625,6 +659,8 @@ def main() -> None:
                 and args.anchor_dropout > 0.0
                 and rng.random() < args.anchor_dropout
             )
+            want_prog_d1 = bool((not args.control_t1) and bucket_kind != "ret" and chosen_T >= 2 and args.prog_w_d1 > 0.0)
+            want_prog_prev = bool((not args.control_t1) and bucket_kind != "ret" and chosen_T >= 3 and args.prog_w_prev > 0.0)
             out = model.forward_from_anchor(
                 batch["anchor_h"],
                 position_ids=batch["position_ids"],
@@ -635,8 +671,11 @@ def main() -> None:
                 control_t1=args.control_t1,
                 return_teacher_coda=(args.lam_kl > 0.0 or args.lam_stop > 0.0),
                 track_expert_jaccard=track_j,
+                prog_targets=batch["labels"] if (want_prog_d1 or want_prog_prev) else None,
+                compute_d1_ref_nll=want_prog_d1,
+                compute_prev_ref_nll=want_prog_prev,
             )
-            # Retention draws use pure teacher KL (`ce_mask=0`); supervised draws use per-doc CE + KL + Bernoulli stop guard
+            # Retention draws use pure teacher KL (`ce_mask=0`); supervised draws use per-doc CE + ProgMargin + KL + stop guard
             ce_mask = (
                 torch.zeros_like(batch["ce_weights"], dtype=torch.float32)
                 if bucket_kind == "ret"
@@ -652,16 +691,27 @@ def main() -> None:
                 lam_stop=args.lam_stop,
                 stop_mask=batch["think_mask"],
                 stop_token_ids=stop_ids,
+                doc_ids=batch["doc_ids"],
+                prog_think_mask=batch["think_mask"],
+                ref_nll_d1=out.d1_valid_nll if want_prog_d1 else None,
+                ref_nll_prev=out.prev_valid_nll if want_prog_prev else None,
+                prog_w_d1=args.prog_w_d1 if want_prog_d1 else 0.0,
+                prog_m_d1=args.prog_m_d1,
+                prog_w_prev=args.prog_w_prev if want_prog_prev else 0.0,
+                prog_m_prev=args.prog_m_prev,
             )
             (res["loss"] / args.grad_accum).backward()
             tot_loss += float(res["loss"].item()) / args.grad_accum
             tot_ce += float(res["ce"].item()) / args.grad_accum
             tot_kl += float(res["kl"].item()) / args.grad_accum
             tot_stop += float(res["stop"].item()) / args.grad_accum
+            tot_prog += float(res["prog"].item()) / args.grad_accum
             tot_valid += int(res["n_valid"].item())
 
         active_lora_or_mixer = [p for p in lora_params if p.requires_grad and p.grad is not None]
-        gnorm_gates = float(clip_grad_norm_(gate_params, 1.0).item())
+        gn_gs = float(clip_grad_norm_(state_gate_only, 1.0).item()) if state_gate_only else 0.0
+        gn_og = float(clip_grad_norm_(other_gate_only, 1.0).item()) if other_gate_only else 0.0
+        gnorm_gates = math.hypot(gn_gs, gn_og)
         gnorm_lora = float(clip_grad_norm_(active_lora_or_mixer, 1.0).item()) if active_lora_or_mixer else 0.0
         opt.step()
 
@@ -673,6 +723,7 @@ def main() -> None:
             "lora_frozen": lora_frozen,
             "loss": round(tot_loss, 5),
             "ce": round(tot_ce, 5),
+            "prog": round(tot_prog, 5),
             "kl": round(tot_kl, 5),
             "stop_bern_kl": round(tot_stop, 6),
             "gnorm_gates": round(gnorm_gates, 4),
@@ -684,7 +735,8 @@ def main() -> None:
             **gdiag,
         }
 
-        if step % args.eval_every == 0 or step == args.abort_check_step or step == args.steps:
+        is_phase_a_boundary = bool(args.freeze_lora_steps > 0 and step == args.freeze_lora_steps)
+        if step % args.eval_every == 0 or is_phase_a_boundary or step == args.abort_check_step or step == args.steps:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             # Always write the checkpoint. Held-out metrics and the budget guard below need a "val" bucket.

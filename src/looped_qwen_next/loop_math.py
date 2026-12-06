@@ -693,6 +693,33 @@ class ChunkedHeadCEKLStop(torch.autograd.Function):
         return dh, None, None, None, None, None, None, None, None, None
 
 
+@torch.no_grad()
+def compute_detached_valid_nll(
+    h_hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    chunk_tokens: int = 2048,
+) -> torch.Tensor:
+    """Detached per-valid-token NLL `float32 [N_valid]` in memory-frugal chunks (`0` autograd graph)."""
+    flat_tgt = targets.reshape(-1)
+    valid = flat_tgt != -100
+    if not bool(valid.any().item()):
+        return torch.zeros(0, dtype=torch.float32, device=h_hidden.device)
+    hs = h_hidden.detach().reshape(-1, h_hidden.shape[-1])[valid]
+    tgt = flat_tgt[valid].long()
+    w_det = lm_head_weight.detach()
+    n_tok = hs.shape[0]
+    chunk = max(1, int(chunk_tokens))
+    out = torch.empty(n_tok, dtype=torch.float32, device=hs.device)
+    for c0 in range(0, n_tok, chunk):
+        c1 = min(c0 + chunk, n_tok)
+        lg = F.linear(hs[c0:c1].to(w_det.dtype), w_det).float()
+        lse = torch.logsumexp(lg, dim=-1)
+        out[c0:c1] = lse - lg.gather(-1, tgt[c0:c1].unsqueeze(-1)).squeeze(-1)
+    return out
+
+
 def chunked_head_ce_kl_stop(
     h_student: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -707,13 +734,29 @@ def chunked_head_ce_kl_stop(
     stop_token_ids: Sequence[int] = (),
     kl_topk: int = 128,
     chunk_tokens: int = 2048,
+    doc_ids: Optional[torch.Tensor] = None,
+    prog_think_mask: Optional[torch.Tensor] = None,
+    ref_nll_d1: Optional[torch.Tensor] = None,
+    ref_nll_prev: Optional[torch.Tensor] = None,
+    prog_w_d1: float = 0.0,
+    prog_m_d1: float = 0.020,
+    prog_w_prev: float = 0.0,
+    prog_m_prev: float = 0.010,
 ) -> Dict[str, torch.Tensor]:
-    """Flatten & compact valid (`targets != -100`) positions BEFORE `lm_head`, then run chunked loss."""
+    """Flatten & compact valid (`targets != -100`) positions BEFORE `lm_head`, then run chunked loss
+    including optional per-document `<think>`-masked Dual Progressive Margin (`T < d=1` and `T < T-1`)."""
     flat_targets = targets.reshape(-1)
     valid = flat_targets != -100
     if not bool(valid.any().item()):
         z = h_student.sum() * 0.0
-        return {"loss": z, "ce": z.detach(), "kl": z.detach(), "stop": z.detach(), "n_valid": torch.tensor(0)}
+        return {
+            "loss": z,
+            "ce": z.detach(),
+            "kl": z.detach(),
+            "stop": z.detach(),
+            "prog": z.detach(),
+            "n_valid": torch.tensor(0),
+        }
 
     hs = h_student.reshape(-1, h_student.shape[-1])[valid]
     ht = h_teacher.reshape(-1, h_teacher.shape[-1])[valid].detach() if h_teacher is not None else None
@@ -734,20 +777,60 @@ def chunked_head_ce_kl_stop(
     else:
         sw = torch.zeros(n_val, dtype=torch.float32, device=dev)
 
-    # Note: we scale kw/sw denominators inside ChunkedHeadCEKLStop by raw mask sum; to weight KL by lam_kl
-    # and stop by lam_stop independent of mask count, pass unscaled masks and multiply here via wrapper:
-    # Actually ChunkedHeadCEKLStop normalizes by sum(kw), which would cancel a constant multiplier!
-    # So pass binary/relative weights into ChunkedHeadCEKLStop per term, or weight grad_h directly:
+    # Optional per-document `<think>`-masked Dual Progressive Margin (`[CRITICAL-D4]`):
+    prog_grad_add = torch.zeros(n_val, dtype=torch.float32, device=dev)
+    prog_loss_val = torch.zeros((), dtype=torch.float32, device=dev)
+    use_d1 = ref_nll_d1 is not None and float(prog_w_d1) > 0.0
+    use_prev = ref_nll_prev is not None and float(prog_w_prev) > 0.0
+    if (use_d1 or use_prev) and bool((cw > 0).any().item()):
+        if use_d1 and ref_nll_d1.numel() != n_val:
+            raise ValueError(f"ref_nll_d1 numel {ref_nll_d1.numel()} != n_val {n_val}")
+        if use_prev and ref_nll_prev.numel() != n_val:
+            raise ValueError(f"ref_nll_prev numel {ref_nll_prev.numel()} != n_val {n_val}")
+        nll_s = compute_detached_valid_nll(h_student, lm_head_weight, targets, chunk_tokens=chunk_tokens)
+        dids = doc_ids.reshape(-1)[valid].to(torch.int64) if doc_ids is not None else torch.zeros(n_val, dtype=torch.int64, device=dev)
+        tmask = (
+            prog_think_mask.reshape(-1)[valid].bool()
+            if prog_think_mask is not None
+            else (stop_mask.reshape(-1)[valid].bool() if stop_mask is not None else torch.ones(n_val, dtype=torch.bool, device=dev))
+        )
+        think_sels = []
+        for d in torch.unique(dids).tolist():
+            sel = (dids == int(d)) & (cw > 0) & tmask
+            cnt = int(sel.sum().item())
+            if cnt > 0:
+                think_sels.append((sel, cnt))
+        if think_sels:
+            w_doc = 1.0 / float(len(think_sels))
+            for sel, cnt in think_sels:
+                l_s = nll_s[sel].mean()
+                mult_d = 0.0
+                if use_d1:
+                    l_r1 = ref_nll_d1.detach().float()[sel].mean()
+                    diff1 = float((l_s - l_r1 + float(prog_m_d1)).item())
+                    if diff1 > 0.0:
+                        prog_loss_val = prog_loss_val + w_doc * float(prog_w_d1) * diff1
+                        mult_d += float(prog_w_d1)
+                if use_prev:
+                    l_rp = ref_nll_prev.detach().float()[sel].mean()
+                    diffp = float((l_s - l_rp + float(prog_m_prev)).item())
+                    if diffp > 0.0:
+                        prog_loss_val = prog_loss_val + w_doc * float(prog_w_prev) * diffp
+                        mult_d += float(prog_w_prev)
+                if mult_d > 0.0:
+                    prog_grad_add[sel] = (w_doc / float(cnt)) * mult_d
+
     loss_ce_kl_stop = _run_weighted_chunked_head(
         hs, ht, lm_head_weight, tgt, cw, kw > 0, float(lam_kl), sw > 0, float(lam_stop),
         tuple(int(x) for x in stop_token_ids), int(kl_topk), int(chunk_tokens),
+        prog_grad_add, prog_loss_val,
     )
     loss_ce_kl_stop["n_valid"] = torch.tensor(n_val, device=dev)
     return loss_ce_kl_stop
 
 
 class _WeightedChunkedHeadFn(torch.autograd.Function):
-    """Exact weighted combination `lam_ce * CE + lam_kl * KL + lam_stop * BernStopKL` in one chunked pass."""
+    """Exact weighted combination `CE + ProgMargin + lam_kl * KL + lam_stop * BernStopKL` in one chunked pass."""
 
     @staticmethod
     def forward(
@@ -764,6 +847,8 @@ class _WeightedChunkedHeadFn(torch.autograd.Function):
         stop_token_ids: Tuple[int, ...],
         kl_topk: int,
         chunk_tokens: int,
+        prog_grad_add: torch.Tensor,
+        prog_loss_val: torch.Tensor,
     ):
         device = hs.device
         orig_dtype = hs.dtype
@@ -775,12 +860,13 @@ class _WeightedChunkedHeadFn(torch.autograd.Function):
         ce_w = ce_mask.float()
         kl_w = kl_mask.float()
         st_w = stop_mask.float()
+        pg_add = prog_grad_add.float()
 
         ce_denom = torch.clamp(ce_w.sum(), min=1.0)
         kl_denom = torch.clamp(kl_w.sum(), min=1.0)
         st_denom = torch.clamp(st_w.sum(), min=1.0)
 
-        has_ce = bool((ce_w > 0).any().item())
+        has_ce = bool((ce_w > 0).any().item()) or bool((pg_add > 0).any().item())
         has_kl = ht is not None and lam_kl > 0.0 and bool((kl_w > 0).any().item())
         has_stop = ht is not None and lam_stop > 0.0 and len(stop_token_ids) > 0 and bool((st_w > 0).any().item())
         stop_idx = torch.tensor(stop_token_ids, dtype=torch.long, device=device) if len(stop_token_ids) > 0 else None
@@ -803,7 +889,7 @@ class _WeightedChunkedHeadFn(torch.autograd.Function):
                 cw = ce_w[c0:c1]
                 tc = tgt[c0:c1].long()
                 ce_sum = ce_sum - torch.sum(cw * logp_s.gather(-1, tc.unsqueeze(-1)).squeeze(-1))
-                sc = (cw / ce_denom).unsqueeze(-1)
+                sc = (cw / ce_denom + pg_add[c0:c1]).unsqueeze(-1)
                 d_logits.add_(p_s * sc)
                 d_logits.scatter_add_(-1, tc.unsqueeze(-1), -sc)
 
@@ -854,25 +940,26 @@ class _WeightedChunkedHeadFn(torch.autograd.Function):
 
             grad_h[c0:c1] = F.linear(d_logits.to(w_detached.dtype), w_detached.t()).float()
 
-        ce_val = ce_sum / ce_denom if has_ce else ce_sum
+        ce_val = ce_sum / ce_denom if bool((ce_w > 0).any().item()) else ce_sum
         kl_val = kl_sum / kl_denom if has_kl else kl_sum
         st_val = stop_sum / st_denom if has_stop else stop_sum
-        total = ce_val + float(lam_kl) * kl_val + float(lam_stop) * st_val
+        pg_val = prog_loss_val.to(device=device, dtype=torch.float32)
+        total = ce_val + pg_val + float(lam_kl) * kl_val + float(lam_stop) * st_val
 
         ctx.save_for_backward(grad_h)
         ctx.orig_dtype = orig_dtype
-        return total, ce_val.detach(), kl_val.detach(), st_val.detach()
+        return total, ce_val.detach(), kl_val.detach(), st_val.detach(), pg_val.detach()
 
     @staticmethod
-    def backward(ctx, d_total, _dce, _dkl, _dst):
+    def backward(ctx, d_total, _dce, _dkl, _dst, _dpg):
         (grad_h,) = ctx.saved_tensors
-        return (grad_h * d_total.float()).to(ctx.orig_dtype), None, None, None, None, None, None, None, None, None, None, None
+        return (grad_h * d_total.float()).to(ctx.orig_dtype), None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 def _run_weighted_chunked_head(
-    hs, ht, w_head, tgt, ce_w, kl_m, lam_kl, st_m, lam_stop, stop_ids, kl_topk, chunk_tokens
+    hs, ht, w_head, tgt, ce_w, kl_m, lam_kl, st_m, lam_stop, stop_ids, kl_topk, chunk_tokens, prog_grad_add, prog_loss_val
 ) -> Dict[str, torch.Tensor]:
-    total, ce_v, kl_v, st_v = _WeightedChunkedHeadFn.apply(
-        hs, ht, w_head, tgt, ce_w, kl_m, lam_kl, st_m, lam_stop, stop_ids, kl_topk, chunk_tokens
+    total, ce_v, kl_v, st_v, pg_v = _WeightedChunkedHeadFn.apply(
+        hs, ht, w_head, tgt, ce_w, kl_m, lam_kl, st_m, lam_stop, stop_ids, kl_topk, chunk_tokens, prog_grad_add, prog_loss_val
     )
-    return {"loss": total, "ce": ce_v, "kl": kl_v, "stop": st_v}
+    return {"loss": total, "ce": ce_v, "kl": kl_v, "stop": st_v, "prog": pg_v}

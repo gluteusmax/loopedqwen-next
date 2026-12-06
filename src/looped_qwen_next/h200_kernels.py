@@ -87,7 +87,7 @@ def vectorized_qsa_indexer_forward(
     n_heads = int(indexer.index_n_heads)
     kv_heads = int(indexer.index_kv_heads)
     head_dim = int(indexer.index_head_dim)
-    block_topk = int(indexer.block_topk)
+    block_topk = int(getattr(indexer, "block_topk", indexer.token_budget // cr))
 
     full_cos, full_sin = position_embeddings
     cur_cos, cur_sin = full_cos[:, -seq_len:, :], full_sin[:, -seq_len:, :]

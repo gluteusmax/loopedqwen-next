@@ -32,6 +32,7 @@ from .loop_math import (
     HorizonLoRALinear,
     LoopNextConfig,
     apply_loop_cd_hidden,
+    compute_detached_valid_nll,
 )
 
 try:
@@ -77,6 +78,8 @@ class LoopedForwardOutput:
     pre_mixer_stream: Optional[torch.Tensor] = None  # [B, S, 4 * hidden_size] for Qwen4Mtp
     pass_hidden_states: Optional[List[torch.Tensor]] = None  # Intermediate coda readouts if deep_supervision
     expert_jaccard: Optional[float] = None
+    d1_valid_nll: Optional[torch.Tensor] = None  # Detached [N_valid] float32 NLL for 1-pass d=1 reference
+    prev_valid_nll: Optional[torch.Tensor] = None  # Detached [N_valid] float32 NLL for Pass T-1 reference
 
 
 class LoRARouterWrapper(nn.Module):
@@ -412,6 +415,12 @@ class LoopedQwen4Exp(nn.Module):
         for mod in self._coda_loras:
             mod.set_context(active, None, None)
 
+    def _any_nonzero_lora_b(self) -> bool:
+        for mod in self._core_loras + self._coda_loras:
+            if bool((mod.lora_b != 0).any().item()):
+                return True
+        return False
+
     def unload_prelude_and_ple(self) -> None:
         """Free `embed_tokens` + `layers[0..core_start-1]` (including the `51.2B` PLE table) on `1x H200`."""
         if self.prelude_unloaded:
@@ -583,6 +592,9 @@ class LoopedQwen4Exp(nn.Module):
         loop_cd_omega: Optional[float] = None,
         loop_cd_ref: Optional[str] = None,
         track_expert_jaccard: bool = False,
+        prog_targets: Optional[torch.Tensor] = None,
+        compute_d1_ref_nll: bool = False,
+        compute_prev_ref_nll: bool = False,
     ) -> LoopedForwardOutput:
         """Run Core `T` passes + Coda starting from Boundary-16 `anchor_h [B, S, 4 * D]`."""
         T = 1 if control_t1 else int(num_passes if num_passes is not None else self.loop_cfg.num_passes)
@@ -675,7 +687,10 @@ class LoopedQwen4Exp(nn.Module):
 
             # Free Stock `T=1` Teacher from `s_0` through frozen Coda (`coda_lora` OFF)!
             teacher_h = None
-            if return_teacher_coda:
+            need_teacher = return_teacher_coda or (
+                compute_d1_ref_nll and prog_targets is not None and not self._any_nonzero_lora_b()
+            )
+            if need_teacher:
                 ht = s_0
                 for lid in range(self.loop_cfg.core_end, n_layers):
                     ht = self._run_single_layer(
@@ -688,14 +703,60 @@ class LoopedQwen4Exp(nn.Module):
                     )
                 teacher_h = self.text_model.hyper_connection_mixer(ht).detach()
 
+            d1_valid_nll: Optional[torch.Tensor] = None
+            if compute_d1_ref_nll and prog_targets is not None and T >= 2:
+                if not self._any_nonzero_lora_b():
+                    d1_valid_nll = compute_detached_valid_nll(teacher_h, self.lm_head.weight, prog_targets)
+                    if not return_teacher_coda:
+                        teacher_h = None
+                else:
+                    self._set_core_lora_state(True, 0, 0)
+                    self._set_coda_lora_state(True)
+                    hd1 = anchor_h.detach()
+                    for lid in range(self.loop_cfg.core_start, n_layers):
+                        hd1 = self._run_single_layer(
+                            self.text_model.layers[lid],
+                            hd1,
+                            pos_emb,
+                            doc_ids=doc_ids,
+                            cu_seqlens=cu_seqlens,
+                            conv_mask=conv_mask,
+                        )
+                    self._set_core_lora_state(False)
+                    self._set_coda_lora_state(False)
+                    hd1_out = self.text_model.hyper_connection_mixer(hd1).detach()
+                    del hd1
+                    d1_valid_nll = compute_detached_valid_nll(hd1_out, self.lm_head.weight, prog_targets)
+                    del hd1_out
+
         # --- Extra Recurrent Passes `p = 1 .. T - 1` ---
         s_prev = s_0
         s_penultimate: Optional[torch.Tensor] = None
+        prev_valid_nll: Optional[torch.Tensor] = None
         last_pass_topk: Optional[List[torch.Tensor]] = None
 
         for p in range(1, T):
             if p == T - 1:
                 s_penultimate = s_prev
+                if compute_prev_ref_nll and prog_targets is not None and T >= 3:
+                    with torch.no_grad():
+                        self._set_core_lora_state(False)
+                        self._set_coda_lora_state(not zero_gates)
+                        hp = s_prev.detach()
+                        for lid in range(self.loop_cfg.core_end, n_layers):
+                            hp = self._run_single_layer(
+                                self.text_model.layers[lid],
+                                hp,
+                                pos_emb,
+                                doc_ids=doc_ids,
+                                cu_seqlens=cu_seqlens,
+                                conv_mask=conv_mask,
+                            )
+                        self._set_coda_lora_state(False)
+                        hp_out = self.text_model.hyper_connection_mixer(hp).detach()
+                        del hp
+                        prev_valid_nll = compute_detached_valid_nll(hp_out, self.lm_head.weight, prog_targets)
+                        del hp_out
                 if track_expert_jaccard:
                     last_pass_topk = []
 
@@ -837,6 +898,8 @@ class LoopedQwen4Exp(nn.Module):
             teacher_hidden_state=teacher_h,
             pre_mixer_stream=pre_mix,
             expert_jaccard=jaccard_val,
+            d1_valid_nll=d1_valid_nll,
+            prev_valid_nll=prev_valid_nll,
         )
 
     def forward(
@@ -1201,6 +1264,7 @@ class LoopedQwen4Exp(nn.Module):
         verify_sha256: bool = True,
         strict: bool = True,
         lora_only: bool = False,
+        scaffold_only: bool = False,
     ) -> dict:
         ckpt_path, meta_path = resolve_checkpoint_spec(path)
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.exists()) else {}
@@ -1223,6 +1287,9 @@ class LoopedQwen4Exp(nn.Module):
         param_map: Dict[str, nn.Parameter] = {
             self._canonical_loop_key(name): param for name, param in self.all_loop_named_parameters()
         }
+
+        if lora_only and scaffold_only:
+            raise ValueError("lora_only and scaffold_only are mutually exclusive")
 
         if lora_only:
             lora_suffixes = (".lora_a", ".lora_b", ".pass_delta", ".rem_delta")
@@ -1263,6 +1330,15 @@ class LoopedQwen4Exp(nn.Module):
             meta["warmstart_lora_shape_mismatch_tensors"] = len(shape_skipped)
             meta["warmstart_lora_missing_in_donor_tensors"] = len(no_donor)
             meta["warmstart_lora_donor_unused_tensors"] = len(donor_unused)
+        elif scaffold_only:
+            copied = 0
+            with torch.no_grad():
+                for k, p in param_map.items():
+                    if k.startswith(("workspace_entry.", "cross_pass_mixers.")) and k in loaded and tuple(loaded[k].shape) == tuple(p.shape):
+                        p.copy_(loaded[k].to(device=p.device, dtype=p.dtype))
+                        copied += 1
+            meta = dict(meta)
+            meta["warmstart_scaffold_copied_tensors"] = copied
         else:
             missing = set(param_map.keys()) - set(loaded.keys())
             unexpected = set(loaded.keys()) - set(param_map.keys())
