@@ -18,7 +18,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -343,12 +343,18 @@ def main() -> None:
 
     import mlx.core as mx
     from mlx_lm.models.cache import LRUPromptCache
-    from mlx_lm.server import APIHandler, ResponseGenerator, _run_http_server
+    from mlx_lm.server import (
+        APIHandler,
+        GenerationContext,
+        Response,
+        ResponseGenerator,
+        _make_sampler,
+        _run_http_server,
+    )
 
     from mlx_flash.looped_qwen38_flash import FlashLoopConfig, LoopedQwen38Flash
     from mlx_flash.qwen4_exp_mlx import load_qwen4_exp_model
     from mlx_flash.speculative_flash import (
-        SpecDecodeStats,
         attach_mtp,
         mtp_speculative_stream,
         resolve_mtp_files,
@@ -396,10 +402,42 @@ def main() -> None:
         def __init__(self):
             import threading
 
-            self.gen_lock = threading.Lock()
             self.cli_args = args
             self.modes = _build_modes(eff_passes)
             self.default_id = "Looped-Qwen3.8-Flash-Next"
+            # MLX graphs and their streams are thread-affine. mlx_lm runs all
+            # generation on its own worker thread, so defer model construction
+            # to the first load()/load_default() call made from that thread.
+            self._load_lock = threading.Lock()
+            self.ready = threading.Event()
+            self.load_error = None
+            self.model = None
+            self.tokenizer = None
+            self.processor = None
+            self.context = None
+            self.mtp_active = False
+            self.model_key = None
+
+        def _ensure_loaded(self):
+            with self._load_lock:
+                if self.ready.is_set():
+                    if self.load_error is not None:
+                        raise self.load_error
+                    return
+                try:
+                    self._load_model()
+                except BaseException as exc:
+                    self.load_error = exc
+                    raise
+                finally:
+                    self.ready.set()
+
+        def wait_ready(self):
+            self.ready.wait()
+            if self.load_error is not None:
+                raise self.load_error
+
+        def _load_model(self):
             logging.info("Loading Qwen3.8-Flash-Next base pack: %s", model_spec)
             base_model, self.tokenizer = load_qwen4_exp_model(model_spec)
             raw_tokenizer = self.tokenizer
@@ -478,6 +516,7 @@ def main() -> None:
                 raise ValueError(
                     f"unknown model {model_path!r}; available: {', '.join(self.modes)}"
                 )
+            self._ensure_loaded()
             return self.model, self.tokenizer
 
     class FlashResponseGenerator(ResponseGenerator):
@@ -499,6 +538,125 @@ def main() -> None:
                 )
             gen_args.max_tokens = min(gen_args.max_tokens, remaining)
             return result
+
+        def _serve_single(self, request, stream):
+            # Runs on mlx_lm's generation thread, where the model was built, so
+            # MTP speculative decoding is safe to use here.
+            provider = self.model_provider
+            rqueue, req, args = request
+            tokenizer = provider.tokenizer
+            model = provider.model
+            use_mtp = (
+                provider.mtp_active
+                and getattr(req, "tools", None) is None
+                and args.top_logprobs <= 0
+            )
+            if not use_mtp:
+                return super()._serve_single(request, stream)
+            logging.info("Serving request with MTP speculative decoding")
+
+            try:
+                prompt, _, _, initial_state, vision = self._tokenize(tokenizer, req, args)
+            except Exception as exc:
+                rqueue.put(exc)
+                return
+            if vision is not None:
+                return super()._serve_single(request, stream)
+
+            try:
+                stop_sequences, text_sm = self._make_state_machine(
+                    provider.model_key, tokenizer, args.stop_words
+                )
+                ctx = GenerationContext(
+                    has_thinking=tokenizer.has_thinking,
+                    has_tool_calling=tokenizer.has_tool_calling,
+                    tool_parser=tokenizer.tool_parser,
+                    text_sm=text_sm,
+                    initial_state=initial_state,
+                    prompt=prompt,
+                    prompt_cache_count=0,
+                )
+                rqueue.put(ctx)
+
+                if args.seed is not None:
+                    mx.random.seed(args.seed)
+
+                sampler = _make_sampler(args, tokenizer)
+                stop_matcher = stop_sequences.matcher()
+                detokenizer = tokenizer.detokenizer
+
+                eos_set = set()
+                raw_eos_ids = getattr(tokenizer, "eos_token_ids", None)
+                if callable(raw_eos_ids):
+                    raw_eos_ids = raw_eos_ids()
+                if isinstance(raw_eos_ids, int):
+                    eos_set.add(int(raw_eos_ids))
+                elif raw_eos_ids is not None:
+                    eos_set.update(int(x) for x in raw_eos_ids)
+                raw_eos_id = getattr(tokenizer, "eos_token_id", None)
+                if isinstance(raw_eos_id, int):
+                    eos_set.add(int(raw_eos_id))
+                elif isinstance(raw_eos_id, (list, tuple, set)):
+                    eos_set.update(int(x) for x in raw_eos_id)
+
+                think_cap = getattr(provider.cli_args, "think_cap", None)
+                think_end = (
+                    tokenizer.encode("</think>", add_special_tokens=False)
+                    if think_cap and bool(getattr(model.cfg, "loop_cd_thinking", False))
+                    else None
+                )
+
+                finish = None
+                last_tok = 0
+                last_lp = 0.0
+                with mx.stream(stream):
+                    for step in mtp_speculative_stream(
+                        model,
+                        prompt,
+                        max_tokens=args.max_tokens,
+                        num_passes=max(1, eff_passes),
+                        num_draft=args.num_draft_tokens,
+                        eos_token_ids=sorted(eos_set),
+                        sampler=sampler,
+                        think_end_tokens=think_end,
+                        think_cap=think_cap,
+                        prefill_step_size=provider.cli_args.prefill_step_size,
+                    ):
+                        tok = int(step.token)
+                        last_tok = tok
+                        last_lp = float(step.logprobs[tok].item())
+                        fr = step.finish_reason
+                        if tok in eos_set:
+                            finish = "stop"
+                            break
+                        detokenizer.add_token(tok)
+                        text = detokenizer.last_segment
+                        if stop_matcher.advance(tok):
+                            fr = "stop"
+                        if fr == "length":
+                            rqueue.put(Response(text, tok, last_lp, None, ()))
+                            finish = "length"
+                            break
+                        rqueue.put(Response(text, tok, last_lp, fr, ()))
+                        if fr is not None:
+                            finish = fr
+                            break
+                    else:
+                        finish = "length"
+
+                detokenizer.finalize()
+                rqueue.put(
+                    Response(
+                        detokenizer.last_segment,
+                        last_tok,
+                        last_lp,
+                        finish or "stop",
+                        (),
+                    )
+                )
+                rqueue.put(None)
+            except Exception as exc:
+                rqueue.put(exc)
 
     badge_str = f"Merged Adapter · T={eff_passes if eff_passes > 0 else 1} · MLX"
     rendered_html = WEB_UI_HTML.replace("__BADGE_TEXT__", badge_str).encode("utf-8")
@@ -526,6 +684,11 @@ def main() -> None:
 
         def handle_models_request(self):
             provider = self.response_generator.model_provider
+            try:
+                provider.wait_ready()
+            except Exception as exc:
+                self.send_json({"error": f"model failed to load: {exc}"}, 500)
+                return
             self.send_json(
                 {
                     "object": "list",
@@ -544,138 +707,15 @@ def main() -> None:
             )
 
         def handle_completion(self, request, stop_words):
-            # ThreadingHTTPServer handles each request on a fresh thread; MLX
-            # needs a stream bound to that thread before any eval/generate.
-            try:
-                import mlx.core as mx
-                mx.set_default_stream(mx.new_stream(mx.gpu))
-            except Exception:
-                pass
             provider = self.response_generator.model_provider
             if self.requested_model == "default_model":
                 self.requested_model = provider.default_id
             if self.requested_model not in provider.modes:
                 self.send_json({"error": f"unknown model {self.requested_model!r}"}, 404)
                 return
-            with provider.gen_lock:
-                if provider.mtp_active and not self.stream and getattr(request, "tools", None) is None:
-                    return self._handle_mtp_nonstream(provider)
-                return super().handle_completion(request, stop_words)
-
-        def _handle_mtp_nonstream(self, provider: FlashModelProvider):
-            try:
-                import mlx.core as mx
-                mx.set_default_stream(mx.new_stream(mx.gpu))
-            except Exception:
-                pass
-            tok = provider.tokenizer
-            on, effort = provider.modes[self.requested_model]
-            caller_kw = dict(self.body.get("chat_template_kwargs") or {})
-            eff_on = bool(caller_kw.get("enable_thinking", on))
-            eff_effort = caller_kw.get("reasoning_effort", effort)
-            provider.model.cfg.loop_cd_thinking = eff_on
-            try:
-                prompt_text = tok.apply_chat_template(
-                    self.body.get("messages", []),
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    enable_thinking=eff_on,
-                    reasoning_effort=eff_effort,
-                )
-            except TypeError:
-                prompt_text = tok.apply_chat_template(
-                    self.body.get("messages", []),
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-            prompt_ids = tok.encode(prompt_text)
-            remaining = provider.context - len(prompt_ids)
-            if remaining <= 0:
-                self.send_json({"error": "prompt exceeds served context"}, 400)
-                return
-            cap = min(self.max_tokens, remaining)
-            eos_set = set()
-            raw_eos_ids = getattr(tok, "eos_token_ids", None)
-            if callable(raw_eos_ids):
-                raw_eos_ids = raw_eos_ids()
-            if isinstance(raw_eos_ids, int):
-                eos_set.add(int(raw_eos_ids))
-            elif raw_eos_ids is not None:
-                eos_set.update(int(x) for x in raw_eos_ids)
-            raw_eos_id = getattr(tok, "eos_token_id", None)
-            if isinstance(raw_eos_id, int):
-                eos_set.add(int(raw_eos_id))
-            elif isinstance(raw_eos_id, (list, tuple, set)):
-                eos_set.update(int(x) for x in raw_eos_id)
-            eos_ids = sorted(eos_set)
-            think_end = (
-                tok.encode("</think>", add_special_tokens=False)
-                if eff_on and args.think_cap
-                else None
-            )
-            req_temp = float(self.body.get("temperature", 0.0) or 0.0)
-            from mlx_lm.sample_utils import make_sampler
-
-            sampler = make_sampler(temp=req_temp) if req_temp > 0.0 else None
-            t0 = time.perf_counter()
-            stats = SpecDecodeStats()
-            out_ids = []
-            for s in mtp_speculative_stream(
-                provider.model,
-                prompt_ids,
-                max_tokens=cap,
-                num_passes=max(1, eff_passes),
-                num_draft=args.num_draft_tokens,
-                eos_token_ids=eos_ids,
-                sampler=sampler,
-                think_end_tokens=think_end,
-                think_cap=args.think_cap if eff_on else None,
-                prefill_step_size=512,
-                stats_out=stats,
-            ):
-                if s.token in eos_set:
-                    break
-                out_ids.append(s.token)
-            elapsed = max(1e-6, time.perf_counter() - t0)
-            raw_text = tok.decode(out_ids)
-            reasoning_content: Optional[str] = None
-            content = raw_text
-            if eff_on and "</think>" in raw_text:
-                rc, _, rest = raw_text.rpartition("</think>")
-                reasoning_content = rc.replace("<think>", "").strip()
-                content = rest.lstrip("\n")
-            elif eff_on and "<think>" in raw_text:
-                reasoning_content = raw_text.replace("<think>", "").strip()
-                content = ""
-            msg = {"role": "assistant", "content": content}
-            if reasoning_content is not None:
-                msg["reasoning_content"] = reasoning_content
-            self.send_json(
-                {
-                    "id": f"chatcmpl-mlx-{int(time.time() * 1000)}",
-                    "object": "chat.completion",
-                    "created": int(time.time()),
-                    "model": self.requested_model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": msg,
-                            "finish_reason": stats.finish_reason,
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": len(prompt_ids),
-                        "completion_tokens": len(out_ids),
-                        "total_tokens": len(prompt_ids) + len(out_ids),
-                    },
-                    "speculative": {
-                        "method": "mtp",
-                        "acceptance_rate": round(stats.acceptance_rate, 4),
-                        "tokens_per_forward": round(stats.tokens_per_target_forward, 3),
-                        "tok_per_s": round(len(out_ids) / elapsed, 2),
-                    },
-                }
-            )
+            # Generation must run on mlx_lm's worker thread where the model was
+            # built; the request thread has no MLX stream of its own.
+            return super().handle_completion(request, stop_words)
 
         def generate_response(self, *g_args, **g_kwargs):
             response = super().generate_response(*g_args, **g_kwargs)
@@ -699,6 +739,9 @@ def main() -> None:
         provider,
         LRUPromptCache(max_size=args.prompt_cache_size, max_bytes=args.prompt_cache_bytes),
     )
+
+    # The generation thread builds the model; wait so the banner is accurate.
+    provider.wait_ready()
 
     disp_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     url = f"http://{disp_host}:{args.port}"
